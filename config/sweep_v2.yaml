@@ -38,7 +38,7 @@
 #
 # NOTE: sky is fixed on and barely moves the in-mask SSIM metric (most val frames
 # are indoor/medical). Judge sky suppression QUALITATIVELY on the logged
-# OpenImages/outdoor panels, not on this scalar.
+# outdoor panels, not on this scalar.
 
 method: grid
 metric:
@@ -170,11 +170,11 @@ parameters:
       #   RESIZE_MODE: "resize+crop"
       #   SAMPLE_EVERY_N: 5
 
-      OPENIMAGESV7:
-        TRAIN_SCENES: ["thescene"]
-        # VAL_SCENES: [""]
+      HYPERSIM:
+        TRAIN_SCENES: ["train"]
+        VAL_SCENES: ["val"]
         RESIZE_MODE: "resize+crop"
-        SAMPLE_EVERY_N: 5
+        SAMPLE_EVERY_N: 1
 
       ENDOSYNTH:
         TRAIN_SCENES: ["scene"]

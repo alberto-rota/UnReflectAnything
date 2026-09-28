@@ -27,7 +27,11 @@ def device_and_directories(config):
     distribute = config.get("DISTRIBUTE", "single")
     if distribute == "ddp":
         device = torch.device(f"cuda:{config.LOCAL_RANK}")
-    elif distribute == "dp" and torch.cuda.is_available() and torch.cuda.device_count() > 1:
+    elif (
+        distribute == "dp"
+        and torch.cuda.is_available()
+        and torch.cuda.device_count() > 1
+    ):
         device = torch.device("cuda:0")
     else:
         device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
@@ -60,11 +64,19 @@ def dataloaders(dataset, config):
 
     distribute = config.get("DISTRIBUTE", "single")
     if distribute == "ddp":
+        from dataset.sampling import build_training_sampler
+
         rank = config["RANK"]
         world_size = config["WORLD_SIZE"]
-        training_sampler = DistributedSampler(
-            training_ds, num_replicas=world_size, rank=rank, shuffle=shuffle
+        # v2: domain-balanced sampler when DATASET_SAMPLING.MODE == "balanced";
+        # it shards by rank like DistributedSampler and supports set_epoch.
+        training_sampler = build_training_sampler(
+            training_ds, config, num_replicas=world_size, rank=rank
         )
+        if training_sampler is None:
+            training_sampler = DistributedSampler(
+                training_ds, num_replicas=world_size, rank=rank, shuffle=shuffle
+            )
         validation_sampler = DistributedSampler(
             validation_ds, num_replicas=world_size, rank=rank, shuffle=False
         )
@@ -76,7 +88,9 @@ def dataloaders(dataset, config):
             num_workers=config.get("NUM_WORKERS", 0),
             pin_memory=config.get("PIN_MEMORY", False),
             drop_last=True,
-            prefetch_factor=config.get("PREFETCH_FACTOR", 2) if config.get("NUM_WORKERS", 0) > 0 else None,
+            prefetch_factor=config.get("PREFETCH_FACTOR", 2)
+            if config.get("NUM_WORKERS", 0) > 0
+            else None,
         )
         validation_dl = torch.utils.data.DataLoader(
             validation_ds,
@@ -86,7 +100,9 @@ def dataloaders(dataset, config):
             num_workers=config.get("NUM_WORKERS", 0),
             pin_memory=config.get("PIN_MEMORY", False),
             drop_last=True,
-            prefetch_factor=config.get("PREFETCH_FACTOR", 2) if config.get("NUM_WORKERS", 0) > 0 else None,
+            prefetch_factor=config.get("PREFETCH_FACTOR", 2)
+            if config.get("NUM_WORKERS", 0) > 0
+            else None,
         )
         return {
             "dataset": {
@@ -231,6 +247,9 @@ def optimizers(model, config):
     # Get learning rates directly from config (consistent access pattern)
     encoder_lr = config.MODEL.RGB_ENCODER.RGB_ENCODER_LR
     token_lr = config.MODEL.TOKEN_INPAINTER.TOKEN_INPAINTER_LR
+    pixel_refiner_cfg = config.MODEL.get("PIXEL_REFINER", {})
+    pixel_refiner_enabled = bool(pixel_refiner_cfg.get("ENABLED", False))
+    pixel_refiner_lr = pixel_refiner_cfg.get("LR", None)
 
     # Get decoder-specific learning rates from config
     decoder_lrs = {}
@@ -244,6 +263,8 @@ def optimizers(model, config):
         missing_lrs.append("RGB_ENCODER_LR")
     if token_lr is None:
         missing_lrs.append("TOKEN_INPAINTER_LR")
+    if pixel_refiner_enabled and pixel_refiner_lr is None:
+        missing_lrs.append("PIXEL_REFINER.LR")
     for decoder_name, decoder_lr in decoder_lrs.items():
         if decoder_lr is None:
             missing_lrs.append(f"DECODER_LR for '{decoder_name}'")
@@ -258,12 +279,15 @@ def optimizers(model, config):
     # Build param groups deterministically.
     # Unwrap DataParallel, DDP, and DataParallelWrapper so parameter names match the real model (no "module." prefix).
     effective_model = model
-    if isinstance(model, (torch.nn.DataParallel, torch.nn.parallel.DistributedDataParallel)):
+    if isinstance(
+        model, (torch.nn.DataParallel, torch.nn.parallel.DistributedDataParallel)
+    ):
         effective_model = model.module
     if isinstance(effective_model, DataParallelWrapper):
         effective_model = effective_model._modules.get("module", effective_model)
     encoder_params = []
     token_params = []
+    pixel_refiner_params = []
     decoder_param_groups = {}  # decoder_name -> list of params
 
     for name, p in effective_model.named_parameters():
@@ -273,6 +297,8 @@ def optimizers(model, config):
             encoder_params.append(p)
         elif name.startswith("token_inpaint."):
             token_params.append(p)
+        elif name.startswith("pixel_refiner."):
+            pixel_refiner_params.append(p)
         elif name.startswith("decoders."):
             # Extract decoder name from parameter name (format: "decoders.{decoder_name}.{rest}")
             parts = name.split(".")
@@ -330,6 +356,20 @@ def optimizers(model, config):
             )
             param_group_components.append("Token Inpainter")
             # logger.info(f"Token Inpainter: LR={token_lr:.2e}")
+
+    if len(pixel_refiner_params) > 0:
+        if not pixel_refiner_enabled or float(pixel_refiner_lr) == 0.0:
+            for p in pixel_refiner_params:
+                p.requires_grad = False
+        else:
+            param_groups.append(
+                {
+                    "params": pixel_refiner_params,
+                    "lr": float(pixel_refiner_lr),
+                    "weight_decay": weight_decay,
+                }
+            )
+            param_group_components.append("Pixel Refiner")
 
     # Add decoder groups with their specific learning rates
     for decoder_name, decoder_params in decoder_param_groups.items():

@@ -305,17 +305,34 @@ class TokenInpainter_Prior(nn.Module):
         seed_noise_std=0.01,
         local_prior_kernel=15,
         prior_fill_iters=1,
+        num_layers=4,
+        use_layer_embedding=False,
+        predict_prior_residual=False,
     ):
         super().__init__()
         self.blocks = nn.ModuleList(
             [_TransformerBlk(dim, heads, drop) for _ in range(depth)]
         )
         self.out_proj = nn.Linear(dim, dim, bias=True)
+        self.predict_prior_residual = bool(predict_prior_residual)
+        if self.predict_prior_residual:
+            nn.init.zeros_(self.out_proj.weight)
+            nn.init.zeros_(self.out_proj.bias)
         self.mask_token = nn.Parameter(torch.zeros(1, 1, dim))
         nn.init.trunc_normal_(self.mask_token, std=0.02)
         self.mask_indicator = nn.Parameter(torch.zeros(1, 1, dim))
         nn.init.trunc_normal_(self.mask_indicator, std=0.02)
         self.use_positional_encoding = use_positional_encoding
+        # v2: the same inpainter is applied to every selected DINO layer, but the
+        # token statistics differ a lot between layer 3 and layer 12. A learned
+        # per-layer embedding (added to every token) tells the network which
+        # layer it is completing. Zero-initialised so a v1 checkpoint loaded with
+        # strict=False behaves identically at step 0.
+        self.layer_embed = (
+            nn.Parameter(torch.zeros(int(num_layers), 1, 1, dim))
+            if use_layer_embedding
+            else None
+        )
 
         # internal niceties (do NOT change mask semantics)
         self._final_norm = nn.LayerNorm(dim) if use_final_norm else None
@@ -327,8 +344,12 @@ class TokenInpainter_Prior(nn.Module):
         # into the interior of large holes (1 == legacy single box-filter prior).
         self._prior_fill_iters = int(prior_fill_iters)
 
-    def forward(self, T: torch.Tensor, patch_inpaint_mask: torch.Tensor):
+    def forward(
+        self, T: torch.Tensor, patch_inpaint_mask: torch.Tensor, layer_idx=None
+    ):
         # T: [B,N,C], patch_inpaint_mask: [B,N] (True = hole)
+        # layer_idx: optional int index of the DINO layer being completed (v2
+        #            layer embedding; ignored when use_layer_embedding=False).
         B, N, C = T.shape
         device = T.device
 
@@ -345,11 +366,16 @@ class TokenInpainter_Prior(nn.Module):
         T_seed = torch.where(mask, self.mask_token.expand(B, N, C), T)
 
         # Blend the local mean prior on the masked positions (does not alter visible tokens)
-        if self._use_local_prior:
+        if self._use_local_prior or self.predict_prior_residual:
             mean_prior = _iterative_mean_prior(
-                T, patch_inpaint_mask, H, W, k=self._prior_kernel,
+                T,
+                patch_inpaint_mask,
+                H,
+                W,
+                k=self._prior_kernel,
                 iters=self._prior_fill_iters,
             )
+        if self._use_local_prior:
             T_seed = torch.where(
                 mask,
                 (1.0 - self._local_prior_weight) * T_seed
@@ -374,6 +400,11 @@ class TokenInpainter_Prior(nn.Module):
             mask, self.mask_indicator.expand(B, N, C), torch.zeros_like(X)
         )
 
+        # v2: per-layer embedding on all tokens
+        if self.layer_embed is not None and layer_idx is not None:
+            li = int(layer_idx) % self.layer_embed.shape[0]
+            X = X + self.layer_embed[li]
+
         # full self-attention across all tokens (NO key padding/masking) — same as your behavior
         for blk in self.blocks:
             X = blk(X)
@@ -383,7 +414,10 @@ class TokenInpainter_Prior(nn.Module):
             X = self._final_norm(X)
 
         # project ALL tokens
-        return self.out_proj(X)
+        prediction = self.out_proj(X)
+        if self.predict_prior_residual:
+            prediction = prediction + torch.where(mask, mean_prior, T)
+        return prediction
 
 
 import torch.nn as nn

@@ -134,11 +134,11 @@ parameters:
       #   RESIZE_MODE: "resize+crop"
       #   SAMPLE_EVERY_N: 5
 
-      OPENIMAGESV7:
-        TRAIN_SCENES: ["thescene"]
-        # VAL_SCENES: [""]
+      HYPERSIM:
+        TRAIN_SCENES: ["train"]
+        VAL_SCENES: ["val"]
         RESIZE_MODE: "resize+crop"
-        SAMPLE_EVERY_N: 5
+        SAMPLE_EVERY_N: 1
       
       ENDOSYNTH:
         TRAIN_SCENES: ["scene"]

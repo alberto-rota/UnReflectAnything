@@ -89,6 +89,13 @@ def inference(
     model: Optional[Any] = None,
     show_progress: bool = False,
     composite: bool = False,
+    mode: str = "feedforward",
+    diffusion_model_id: Optional[str] = None,
+    diffusion_steps: int = 30,
+    diffusion_guidance_scale: float = 7.5,
+    diffusion_prompt: Optional[str] = None,
+    diffusion_negative_prompt: Optional[str] = None,
+    diffusion_seed: Optional[int] = None,
 ) -> Optional[torch.Tensor]:
     """Run inference on input image(s) to remove specular reflections.
 
@@ -115,6 +122,15 @@ def inference(
             function skips model creation (weights_path / config / device
             are ignored).
         show_progress: If ``True``, show a tqdm progress bar over images (used by CLI).
+        composite: Preserve source pixels outside the predicted mask in feed-forward mode.
+        mode: ``"feedforward"`` (default, deterministic) or ``"diffusion"``
+            (slower latent inpainting inside the predicted mask).
+        diffusion_model_id: Optional Hugging Face latent-inpainting model ID.
+        diffusion_steps: Denoising steps for diffusion mode.
+        diffusion_guidance_scale: Text guidance scale for diffusion mode.
+        diffusion_prompt: Optional positive prompt for diffusion mode.
+        diffusion_negative_prompt: Optional negative prompt for diffusion mode.
+        diffusion_seed: Optional deterministic seed for diffusion mode.
 
     Returns:
         ``[B, 3, H, W]`` diffuse tensor when *output* is ``None``, else
@@ -145,6 +161,13 @@ def inference(
             dilation=dilation,
             verbose=verbose,
             composite=composite,
+            mode=mode,
+            diffusion_model_id=diffusion_model_id,
+            diffusion_steps=diffusion_steps,
+            diffusion_guidance_scale=diffusion_guidance_scale,
+            diffusion_prompt=diffusion_prompt,
+            diffusion_negative_prompt=diffusion_negative_prompt,
+            diffusion_seed=diffusion_seed,
         )
 
     input_path = Path(input).expanduser().resolve()
@@ -168,11 +191,19 @@ def inference(
                 resize_output=resize_output,
                 verbose=verbose,
                 composite=composite,
+                mode=mode,
+                diffusion_model_id=diffusion_model_id,
+                diffusion_steps=diffusion_steps,
+                diffusion_guidance_scale=diffusion_guidance_scale,
+                diffusion_prompt=diffusion_prompt,
+                diffusion_negative_prompt=diffusion_negative_prompt,
+                diffusion_seed=diffusion_seed,
             )
     else:
         output_path = Path(output).expanduser().resolve()
         # Single file in → allow output to be a file path; dir in → output is a dir
         from ._shared import DEFAULT_IMAGE_EXTENSIONS
+
         output_is_file = (
             input_path.is_file()
             and output_path.suffix.lower() in DEFAULT_IMAGE_EXTENSIONS
@@ -193,6 +224,13 @@ def inference(
             verbose=verbose,
             show_progress=show_progress,
             composite=composite,
+            mode=mode,
+            diffusion_model_id=diffusion_model_id,
+            diffusion_steps=diffusion_steps,
+            diffusion_guidance_scale=diffusion_guidance_scale,
+            diffusion_prompt=diffusion_prompt,
+            diffusion_negative_prompt=diffusion_negative_prompt,
+            diffusion_seed=diffusion_seed,
         )
         return None
 
@@ -212,6 +250,13 @@ def _inference_tensor(
     dilation: int = 40,
     verbose: bool = False,
     composite: bool = False,
+    mode: str = "feedforward",
+    diffusion_model_id: Optional[str] = None,
+    diffusion_steps: int = 30,
+    diffusion_guidance_scale: float = 7.5,
+    diffusion_prompt: Optional[str] = None,
+    diffusion_negative_prompt: Optional[str] = None,
+    diffusion_seed: Optional[int] = None,
 ) -> torch.Tensor:
     """Run inference on a ``[B, 3, H, W]`` tensor, return ``[B, 3, H, W]`` diffuse."""
     if input_tensor.dim() != 4:
@@ -225,7 +270,9 @@ def _inference_tensor(
 
     mdl = _ensure_model(model, weights_path, config, device, verbose)
     torch_device = _model_device(mdl, device)
-    input_tensor = input_tensor.to(device=torch_device, dtype=torch.float32)  # [B,3,H,W]
+    input_tensor = input_tensor.to(
+        device=torch_device, dtype=torch.float32
+    )  # [B,3,H,W]
 
     mdl.eval()
     with torch.no_grad():
@@ -234,6 +281,13 @@ def _inference_tensor(
             threshold=threshold,
             dilation=dilation,
             composite=composite,
+            mode=mode,
+            diffusion_model_id=diffusion_model_id,
+            diffusion_steps=diffusion_steps,
+            diffusion_guidance_scale=diffusion_guidance_scale,
+            diffusion_prompt=diffusion_prompt,
+            diffusion_negative_prompt=diffusion_negative_prompt,
+            diffusion_seed=diffusion_seed,
         )  # [B, 3, H, W]
     return diffuse
 
@@ -251,6 +305,13 @@ def _inference_files_return_tensors(
     resize_output: bool = True,
     verbose: bool = False,
     composite: bool = False,
+    mode: str = "feedforward",
+    diffusion_model_id: Optional[str] = None,
+    diffusion_steps: int = 30,
+    diffusion_guidance_scale: float = 7.5,
+    diffusion_prompt: Optional[str] = None,
+    diffusion_negative_prompt: Optional[str] = None,
+    diffusion_seed: Optional[int] = None,
 ) -> torch.Tensor:
     """Load images from disk, run model forward, return stacked tensor."""
     from PIL import Image
@@ -270,7 +331,9 @@ def _inference_files_return_tensors(
     image_paths = (
         [input_path]
         if input_path.is_file()
-        else list_image_paths_minimal(input_path, DEFAULT_IMAGE_EXTENSIONS, verbose=verbose)
+        else list_image_paths_minimal(
+            input_path, DEFAULT_IMAGE_EXTENSIONS, verbose=verbose
+        )
     )
 
     results = []
@@ -287,7 +350,8 @@ def _inference_files_return_tensors(
                 batch_tensors.append(resized)
 
         rgb_batch = torch.stack(batch_tensors, dim=0).to(
-            device=torch_device, dtype=torch.float32,
+            device=torch_device,
+            dtype=torch.float32,
         )  # [B, 3, H, W]
 
         with torch.no_grad():
@@ -296,6 +360,13 @@ def _inference_files_return_tensors(
                 threshold=threshold,
                 dilation=dilation,
                 composite=composite,
+                mode=mode,
+                diffusion_model_id=diffusion_model_id,
+                diffusion_steps=diffusion_steps,
+                diffusion_guidance_scale=diffusion_guidance_scale,
+                diffusion_prompt=diffusion_prompt,
+                diffusion_negative_prompt=diffusion_negative_prompt,
+                diffusion_seed=diffusion_seed,
             )  # [B, 3, H, W]
         results.append(diffuse.cpu())
 
@@ -313,6 +384,13 @@ def _inference_files_save(
     verbose: bool = False,
     show_progress: bool = False,
     composite: bool = False,
+    mode: str = "feedforward",
+    diffusion_model_id: Optional[str] = None,
+    diffusion_steps: int = 30,
+    diffusion_guidance_scale: float = 7.5,
+    diffusion_prompt: Optional[str] = None,
+    diffusion_negative_prompt: Optional[str] = None,
+    diffusion_seed: Optional[int] = None,
 ) -> None:
     """Run model forward on image files and save results to disk."""
     from PIL import Image
@@ -331,23 +409,28 @@ def _inference_files_save(
     input_dir = input_path if input_path.is_dir() else input_path.parent
     # Single file out: output_path is the exact destination file; else output is a dir
     output_is_single_file = (
-        input_path.is_file() and bool(output_path.suffix)
+        input_path.is_file()
+        and bool(output_path.suffix)
         and output_path.suffix.lower() in DEFAULT_IMAGE_EXTENSIONS
     )
     output_dir = (
-        output_path.parent if output_is_single_file
+        output_path.parent
+        if output_is_single_file
         else (output_path if output_path.is_dir() else output_path.parent)
     )
     image_paths = (
         [input_path]
         if input_path.is_file()
-        else list_image_paths_minimal(input_dir, DEFAULT_IMAGE_EXTENSIONS, verbose=verbose)
+        else list_image_paths_minimal(
+            input_dir, DEFAULT_IMAGE_EXTENSIONS, verbose=verbose
+        )
     )
 
     model.eval()
 
     if show_progress:
         from tqdm import tqdm
+
         pbar = tqdm(total=len(image_paths), unit="img", desc="Inference")
     else:
         pbar = None
@@ -365,7 +448,8 @@ def _inference_files_save(
                 batch_tensors.append(resized)
 
         rgb_batch = torch.stack(batch_tensors, dim=0).to(
-            device=torch_device, dtype=torch.float32,
+            device=torch_device,
+            dtype=torch.float32,
         )  # [B, 3, H, W]
 
         with torch.no_grad():
@@ -374,6 +458,13 @@ def _inference_files_save(
                 threshold=threshold,
                 dilation=dilation,
                 composite=composite,
+                mode=mode,
+                diffusion_model_id=diffusion_model_id,
+                diffusion_steps=diffusion_steps,
+                diffusion_guidance_scale=diffusion_guidance_scale,
+                diffusion_prompt=diffusion_prompt,
+                diffusion_negative_prompt=diffusion_negative_prompt,
+                diffusion_seed=diffusion_seed,
             )  # [B, 3, H, W]
 
         if output_is_single_file and len(batch_paths) == 1:
@@ -525,7 +616,9 @@ def parse_cli():
     if num_workers < 0:
         raise ValueError("num_workers must be non-negative")
 
-    raw_composite = raw_options.get("composite", raw_options.get("COMPOSITE_AT_INFERENCE", False))
+    raw_composite = raw_options.get(
+        "composite", raw_options.get("COMPOSITE_AT_INFERENCE", False)
+    )
     if isinstance(raw_composite, dict):
         raw_composite = raw_composite.get("value", False)
     composite = bool(raw_composite)

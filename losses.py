@@ -85,7 +85,6 @@ class UnReflectLoss(nn.Module):
         weight_highlight_loss=1.0,
         weight_image_reconstruction=0.5,
         weight_alpha_regularization=0.0,
-
         hlreg_w_l1=1.0,
         hlreg_use_charb=True,
         hlreg_w_dice=0.2,
@@ -113,9 +112,13 @@ class UnReflectLoss(nn.Module):
         diffuse_hl_target_brightness: float = None,  # Target brightness/luminance (None = use threshold)
         diffuse_hl_use_luminance: bool = False,  # Use perceptually-weighted luminance instead of mean brightness
         # Ring consistency loss parameters
-        weight_ring_consistency: float = 0.0, # Weight for statistical consistency between hole and ring
-        ring_consistency_var_weight: float = 0.5, # Weight for variance term
-        ring_consistency_texture_weight: float = 1.0, # Weight for texture term
+        weight_ring_consistency: float = 0.0,  # Weight for statistical consistency between hole and ring
+        ring_consistency_var_weight: float = 0.5,  # Weight for variance term
+        ring_consistency_texture_weight: float = 1.0,  # Weight for texture term
+        # v2: hole-focused pixel loss and per-layer token loss weights
+        weight_diffuse_inhole: float = 0.0,  # L1+SSIM on synthetic hole ∩ supervised pixels
+        weight_diffuse_grad_inhole: float = 0.0,  # RGB finite-difference loss inside clean holes
+        token_layer_weights=None,  # per-layer weights for the token-inpaint loss (None = uniform)
         **kwargs,
     ):
         super().__init__()
@@ -146,6 +149,9 @@ class UnReflectLoss(nn.Module):
 
         # Diffuse highlight penalty parameters
         self.weight_diffuse_highlight_penalty = weight_diffuse_highlight_penalty
+        # v2 hole-focused diffuse loss
+        self.weight_diffuse_inhole = float(weight_diffuse_inhole or 0.0)
+        self.weight_diffuse_grad_inhole = float(weight_diffuse_grad_inhole or 0.0)
 
         # Component weights dictionary for easy access
         self.component_weights = {
@@ -183,6 +189,7 @@ class UnReflectLoss(nn.Module):
 
         self.token_inpaint_loss = TokenInpaintLoss(
             token_feat_alpha=token_feat_alpha,
+            layer_weights=token_layer_weights,
         )
 
         self.diffuse_highlight_penalty_loss = DiffuseHighlightPenaltyLoss(
@@ -287,6 +294,56 @@ class UnReflectLoss(nn.Module):
             losses[f"{comp_name.capitalize()}"] = comp_loss
 
         # ====================================================================
+        # v2: Diffuse loss restricted to the synthetic hole
+        # ====================================================================
+        # The `Diffuse` loss above averages over every supervised pixel, and
+        # 95%+ of those are an identity map. This term grades only the pixels
+        # the model must actually hallucinate: inpaint region ∩ supervised
+        # (real dataset highlights are excluded by the supervision mask).
+        if (
+            self.weight_diffuse_inhole > 0
+            and "diffuse" in prediction
+            and "diffuse" in ground_truth
+        ):
+            hole_sup = pixel_inpaint_mask.float() * pixel_supervision_mask.float()
+            if hole_sup.sum() > 0:
+                pred_rgb = prediction["diffuse"][:, :3]
+                gt_rgb = ground_truth["diffuse"][:, :3]
+                ih_l1 = self.masked_l1_loss(pred_rgb, gt_rgb, hole_sup)
+                ih_ssim = self.masked_ssim_loss(pred_rgb, gt_rgb, hole_sup)
+                losses["DiffuseInHole"] = ih_l1 + (1.0 - ih_ssim)
+            else:
+                losses["DiffuseInHole"] = torch.zeros(
+                    (), device=pixel_inpaint_mask.device
+                )
+        else:
+            losses["DiffuseInHole"] = torch.zeros(())
+
+        if (
+            self.weight_diffuse_grad_inhole > 0
+            and "diffuse" in prediction
+            and "diffuse" in ground_truth
+        ):
+            hole_sup = pixel_inpaint_mask.float() * pixel_supervision_mask.float()
+            pred_rgb = prediction["diffuse"][:, :3]
+            gt_rgb = ground_truth["diffuse"][:, :3]
+            horizontal_mask = hole_sup[..., :, 1:] * hole_sup[..., :, :-1]
+            vertical_mask = hole_sup[..., 1:, :] * hole_sup[..., :-1, :]
+            horizontal = self.masked_l1_loss(
+                pred_rgb[..., :, 1:] - pred_rgb[..., :, :-1],
+                gt_rgb[..., :, 1:] - gt_rgb[..., :, :-1],
+                horizontal_mask,
+            )
+            vertical = self.masked_l1_loss(
+                pred_rgb[..., 1:, :] - pred_rgb[..., :-1, :],
+                gt_rgb[..., 1:, :] - gt_rgb[..., :-1, :],
+                vertical_mask,
+            )
+            losses["DiffuseGradInHole"] = horizontal + vertical
+        else:
+            losses["DiffuseGradInHole"] = torch.zeros(())
+
+        # ====================================================================
         # Image reconstruction loss
         # ====================================================================
         # Supervise reconstructed composite image on pixel_supervision_mask
@@ -330,7 +387,7 @@ class UnReflectLoss(nn.Module):
         # Seam loss and TV in hole
         # ====================================================================
         # Boundary consistency: match gradients and pixels along seam
-        if "diffuse" in prediction:
+        if self.weight_seam > 0 and "diffuse" in prediction:
             D_hat = prediction["diffuse"][:, :3]
             # Prefer clean diffuse GT if present; otherwise fallback to input
             D_ref = ground_truth.get("diffuse")[:, :3]
@@ -403,13 +460,13 @@ class UnReflectLoss(nn.Module):
             # Create ring mask using the same kernel as SeamLoss
             pad = self.ring_dilate_kernel // 2
             dilated = nn.functional.max_pool2d(
-                pixel_inpaint_mask.float(), 
-                kernel_size=self.ring_dilate_kernel, 
-                stride=1, 
-                padding=pad
+                pixel_inpaint_mask.float(),
+                kernel_size=self.ring_dilate_kernel,
+                stride=1,
+                padding=pad,
             )
             ring_mask = (dilated - pixel_inpaint_mask.float()).clamp(0, 1)
-            
+
             # If ring is empty (no holes), loss is zero
             if ring_mask.sum() > 0:
                 # Use the new adaptive dark region consistency loss
@@ -417,7 +474,7 @@ class UnReflectLoss(nn.Module):
                     diffuse_rgb,
                     pixel_inpaint_mask.float(),
                     ring_mask,
-                    dark_threshold=0.2 # Threshold for "dark" region
+                    dark_threshold=0.2,  # Threshold for "dark" region
                 )
                 losses["RingConsistency"] = rc_loss
             else:
@@ -450,6 +507,8 @@ class UnReflectLoss(nn.Module):
         total = total + self.weight_token_inpaint * losses["TokenInpaint"]
         total = total + self.weight_diffuse_highlight_penalty * losses["HPenalty"]
         total = total + self.weight_ring_consistency * losses["RingConsistency"]
+        total = total + self.weight_diffuse_inhole * losses["DiffuseInHole"]
+        total = total + self.weight_diffuse_grad_inhole * losses["DiffuseGradInHole"]
 
         losses["total"] = total
         return losses

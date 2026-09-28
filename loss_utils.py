@@ -591,10 +591,17 @@ class TokenInpaintLoss(nn.Module):
         - Loss is averaged over all layers
     """
 
-    def __init__(self, token_feat_alpha: float = 0.5):
+    def __init__(self, token_feat_alpha: float = 0.5, layer_weights=None):
         super().__init__()
         self.token_feat_alpha = token_feat_alpha
         self.cos_sim = nn.CosineSimilarity(dim=-1)
+        # v2: optional per-layer weights (same length as the token lists).
+        # None = uniform average over layers (v1).
+        self.layer_weights = (
+            [float(w) for w in layer_weights]
+            if isinstance(layer_weights, (list, tuple)) and len(layer_weights) > 0
+            else None
+        )
 
     def forward(
         self,
@@ -622,8 +629,16 @@ class TokenInpaintLoss(nn.Module):
         if not do_we_even_supervise:
             return torch.zeros((), device=tokens_teacher[0].device)
 
+        weights = self.layer_weights
+        if weights is not None and len(weights) != len(tokens_completed):
+            raise ValueError(
+                f"TOKEN_LAYER_WEIGHTS has {len(weights)} entries but the model returns "
+                f"{len(tokens_completed)} token layers."
+            )
+        w_sum = 0.0
+
         # For each DINO hidden state
-        for Tc, Tt in zip(tokens_completed, tokens_teacher):
+        for li, (Tc, Tt) in enumerate(zip(tokens_completed, tokens_teacher)):
             # Tc, Tt: (B, N, C)
             # Index only masked-supervised positions
 
@@ -641,11 +656,13 @@ class TokenInpaintLoss(nn.Module):
             # Combined L1 and cosine distance
             l1 = (Tc_m - Tt_m).abs().mean()
             cosd = 1.0 - self.cos_sim(Tc_m, Tt_m).mean()
-            l_total = l_total + (
+            w = weights[li] if weights is not None else 1.0
+            w_sum += w
+            l_total = l_total + w * (
                 self.token_feat_alpha * l1 + (1.0 - self.token_feat_alpha) * cosd
             )
 
-        return l_total / max(1, len(tokens_completed))
+        return l_total / max(w_sum, 1e-8)
 
 
 class DiffuseHighlightPenaltyLoss(nn.Module):

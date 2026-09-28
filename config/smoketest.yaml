@@ -1,0 +1,251 @@
+parameters:
+  MODEL:
+    value:
+      MODEL_CLASS: UnReflect_Model_TokenInpainter
+      MODEL_MODULE: models
+      RGB_ENCODER:
+        ENCODER: facebook/dinov3-vitl16-pretrain-lvd1689m
+        IMAGE_SIZE: 896
+        RETURN_SELECTED_LAYERS:
+        - 3
+        - 6
+        - 9
+        - 12
+        RGB_ENCODER_LR: 0.0
+      DECODERS:
+        diffuse:
+          FEATURE_DIM: 1024
+          REASSEMBLE_OUT_CHANNELS:
+          - 768
+          - 1024
+          - 1536
+          - 2048
+          REASSEMBLE_FACTORS:
+          - 4.0
+          - 2.0
+          - 1.0
+          - 0.5
+          READOUT_TYPE: ignore
+          FROM_PRETRAINED: diffuse_decoder.pt
+          USE_BN: false
+          DROPOUT: 0.1
+          OUTPUT_IMAGE_SIZE:
+          - 896
+          - 896
+          OUTPUT_CHANNELS: 3
+          DECODER_LR: 0.0
+          NUM_FUSION_BLOCKS_TRAINABLE: 1
+          TRAIN_RGB_HEAD: true
+        highlight:
+          FEATURE_DIM: 1024
+          REASSEMBLE_OUT_CHANNELS:
+          - 96
+          - 192
+          - 384
+          - 768
+          REASSEMBLE_FACTORS:
+          - 4.0
+          - 2.0
+          - 1.0
+          - 0.5
+          READOUT_TYPE: ignore
+          USE_BN: false
+          DROPOUT: 0.1
+          OUTPUT_IMAGE_SIZE:
+          - 896
+          - 896
+          OUTPUT_CHANNELS: 1
+          DECODER_LR: 0.0005
+          NUM_FUSION_BLOCKS_TRAINABLE: null
+      TOKEN_INPAINTER:
+        TOKEN_INPAINTER_CLASS: TokenInpainter_Prior
+        TOKEN_INPAINTER_MODULE: token_inpainters
+        TOKEN_INPAINTER_LR: 0.0001
+        DEPTH: 6
+        HEADS: 16
+        DROP: 0.05
+        USE_POSITIONAL_ENCODING: true
+        USE_FINAL_NORM: true
+        USE_LOCAL_PRIOR: true
+        LOCAL_PRIOR_WEIGHT: 0.5
+        LOCAL_PRIOR_KERNEL: 5
+        SEED_NOISE_STD: 0.02
+  INPAINT_MASK_DILATION:
+    value: 3
+  USE_TORCH_COMPILE:
+    value: false
+  DISTRIBUTE:
+    value: singlegpu
+  DATASETS:
+    value:
+      SCANNET:
+        TRAIN_SCENES:
+        - train
+        VAL_SCENES:
+        - val
+        TARGET_SIZE:
+        - 896
+        - 896
+        RESIZE_MODE: resize+crop
+        SAMPLE_EVERY_N: 1
+        LOAD_RGB_ONLY: true
+        FEW_IMAGES: false
+  FEW_IMAGES_ALL_DATASETS:
+    value: false
+  BATCH_SIZE:
+    value: 2
+  NUM_WORKERS:
+    value: 2
+  SHUFFLE:
+    value: true
+  PIN_MEMORY:
+    value: true
+  PREFETCH_FACTOR:
+    value: 2
+  MOGE_MODEL:
+    value: Ruicheng/moge-2-vits-normal
+  SURFACE_ROUGHNESS:
+    value: 8.0
+  INTENSITY:
+    value: 2.0
+  LIGHT_DISTANCE_RANGE:
+    value:
+    - 0.0
+    - 1
+  LIGHT_LEFT_RIGHT_ANGLE:
+    value:
+    - 0
+    - 360
+  LIGHT_ABOVE_BELOW_ANGLE:
+    value:
+    - 0
+    - 360
+  DATASET_HIGHLIGHT_DILATION:
+    value: 25
+  DATASET_HIGHLIGHT_THRESHOLD:
+    value: 0.9
+  DATASET_HIGHLIGHT_USE_LUMINANCE:
+    value: true
+  HIGHLIGHT_COLOR:
+    value:
+    - 1.0
+    - 1.0
+    - 1.0
+  CLAMP_RECONSTRUCTION:
+    value: true
+  LEARNING_RATE:
+    value: 0.001
+  WEIGHT_DECAY:
+    value: 0.0
+  EPOCHS:
+    value: 1
+  GRADIENT_ACCUMULATION_STEPS:
+    value: 1
+  WARMUP:
+    value: 100
+  GRADIENT_CLIPPING_MAX_NORM:
+    value: 8
+  LR_SCHEDULER:
+    value:
+      ONPLATEAU:
+        PATIENCE: 5
+        FACTOR: 0.1
+      STEPWISE:
+        N_STEPS: 4
+        GAMMA: 0.5
+  SWITCH_OPTIMIZER_EPOCH:
+    value: null
+  OPTIMIZER_BOOTSTRAP_NAME:
+    value: AdamW
+  OPTIMIZER_REFINING_NAME:
+    value: AdamW
+  EARLY_STOPPING_PATIENCE:
+    value: 10
+  SAVE_INTERVAL:
+    value: 5
+  DATASET_HIGHLIGHT_SUPERVISION_THRESHOLD:
+    value: 0.1
+  SPECULAR_LOSS_WEIGHT:
+    value: 0.0
+  DIFFUSE_LOSS_WEIGHT:
+    value: 0.0
+  HIGHLIGHT_LOSS_WEIGHT:
+    value: 1.0
+  TOKEN_INPAINT_LOSS_WEIGHT:
+    value: 1.0
+  IMAGE_RECONSTRUCTION_LOSS_WEIGHT:
+    value: 0.0
+  SATURATION_RING_LOSS_WEIGHT:
+    value: 0.0
+  WEIGHT_CONTEXT_IDENTITY:
+    value: 0.0
+  WEIGHT_TV_IN_HOLE:
+    value: 0.0
+  RING_KERNEL_SIZE:
+    value: 11
+  RING_VAR_WEIGHT:
+    value: 0.5
+  RING_TEXTURE_WEIGHT:
+    value: 1.0
+  HLREG_W_L1:
+    value: 1.0
+  HLREG_USE_CHARB:
+    value: true
+  HLREG_W_DICE:
+    value: 0.2
+  HLREG_W_SSIM:
+    value: 0.0
+  HLREG_W_GRAD:
+    value: 0.0
+  HLREG_W_TV:
+    value: 0.0
+  HLREG_BALANCE_MODE:
+    value: auto
+  HLREG_POS_WEIGHT:
+    value: 1.0
+  HLREG_FOCAL_GAMMA:
+    value: 2.0
+  RING_DILATE_KERNEL:
+    value: 17
+  WEIGHT_SEAM:
+    value: 0.5
+  SEAM_USE_CHARB:
+    value: true
+  SEAM_WEIGHT_GRAD:
+    value: 0.0
+  TOKEN_FEAT_ALPHA:
+    value: 0.5
+  WEIGHT_DIFFUSE_HIGHLIGHT_PENALTY:
+    value: 0.1
+  DIFFUSE_HL_THRESHOLD:
+    value: 0.85
+  DIFFUSE_HL_USE_CHARB:
+    value: true
+  DIFFUSE_HL_PENALTY_MODE:
+    value: brightness
+  DIFFUSE_HL_TARGET_BRIGHTNESS:
+    value: null
+  DIFFUSE_HL_USE_LUMINANCE:
+    value: false
+  LOG_INTERVAL:
+    value: 1
+  WANDB_LOG_INTERVAL:
+    value: 1
+  IMAGE_LOG_INTERVAL:
+    value: 1000
+  NO_WANDB:
+    value: true
+  MLCP_ENABLED:
+    value: true
+  MLCP_PROJECT:
+    value: UnReflectAnything
+  MODEL_WATCHER_FREQ_WANDB:
+    value: 50
+  WANDB_ENTITY:
+    value: unreflect-anything
+  WANDB_PROJECT:
+    value: UnReflectAnything
+  NOTES:
+    value: local GB10 smoke test
+  INPAINT_MASK_THRESHOLD:
+    value: 0.2

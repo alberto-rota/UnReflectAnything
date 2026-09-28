@@ -1,0 +1,6 @@
+BASE_CONFIG: train_expanded_prior_pilot.yaml
+parameters:
+  EPOCHS:
+    value: 16
+  NOTES:
+    value: "long16-matched-expanded-prior-residual-frozen-decoder-seed20260925"

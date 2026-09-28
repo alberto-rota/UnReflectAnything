@@ -47,6 +47,71 @@ def _resolve_highlight_param(
     return value
 
 
+def _resolve_num_lights(
+    value: Union[int, Sequence[int]], batch_size: int, device: torch.device
+) -> Tuple[int, torch.Tensor]:
+    """
+    Resolve the per-sample number of point lights.
+
+    value: int K (every sample gets K lights) or [min, max] (uniform integer
+    per sample). Returns (K_max, weights) where weights is a [B, K_max-1]
+    float tensor with 1.0 for every *extra* light (index >= 1) that is active
+    for that sample and 0.0 otherwise, so a single batched render can host a
+    variable light count.
+    """
+    if isinstance(value, (list, tuple)) and len(value) == 2:
+        lo, hi = int(value[0]), int(value[1])
+        lo, hi = max(1, min(lo, hi)), max(1, max(lo, hi))
+        k = torch.randint(lo, hi + 1, (batch_size,), device=device)  # [B]
+    else:
+        k_int = max(1, int(value) if value is not None else 1)
+        k = torch.full((batch_size,), k_int, device=device, dtype=torch.long)
+    k_max = int(k.max().item())
+    if k_max <= 1:
+        return 1, torch.zeros((batch_size, 0), device=device)
+    idx = torch.arange(1, k_max, device=device).view(1, -1)  # extra light indices
+    weights = (idx < k.view(-1, 1)).float()  # [B, K_max-1]
+    return k_max, weights
+
+
+def sample_light_color(
+    batch_size: int,
+    saturation_max: float,
+    device: torch.device,
+    dtype: torch.dtype = torch.float32,
+) -> torch.Tensor:
+    """
+    Sample a per-sample light tint as RGB in [0,1] with max channel == 1.
+
+    Hue is uniform, HSV saturation is uniform in [0, saturation_max], value is
+    1. saturation_max == 0 returns pure white (v1 behaviour). Real light sources
+    (halogen, LED, xenon endoscope sources) are never perfectly white, and the
+    tint is what produces the colour fringes at the border of clipped
+    highlights once the composite is additive + clamped.
+    """
+    if saturation_max is None or saturation_max <= 0.0:
+        return torch.ones((batch_size, 3), device=device, dtype=dtype)
+    h = torch.rand(batch_size, device=device, dtype=dtype) * 6.0  # hue sector
+    s = torch.rand(batch_size, device=device, dtype=dtype) * float(saturation_max)
+    c = s  # chroma with v = 1
+    x = c * (1.0 - (torch.remainder(h, 2.0) - 1.0).abs())
+    zeros = torch.zeros_like(c)
+    sector = h.floor().long().clamp(0, 5)
+    r = torch.stack([c, x, zeros, zeros, x, c], dim=1)
+    g = torch.stack([x, c, c, x, zeros, zeros], dim=1)
+    b = torch.stack([zeros, zeros, x, c, c, x], dim=1)
+    rgb = torch.stack(
+        [
+            r.gather(1, sector[:, None]),
+            g.gather(1, sector[:, None]),
+            b.gather(1, sector[:, None]),
+        ],
+        dim=1,
+    ).squeeze(-1)  # [B,3] chroma components
+    m = 1.0 - c  # value 1 -> add (v - c)
+    return (rgb + m[:, None]).clamp(0.0, 1.0)
+
+
 def apply_highlight_falloff(
     H: torch.Tensor,
     falloff: Union[float, torch.Tensor],
@@ -187,7 +252,9 @@ def make_large_highlight_mask(
         h0, w0 = max(2, H // sc), max(2, W // sc)
         warp = F.interpolate(
             torch.randn(1, 2, h0, w0, device=device, dtype=dtype),
-            size=(H, W), mode="bicubic", align_corners=False,
+            size=(H, W),
+            mode="bicubic",
+            align_corners=False,
         )
         warp = warp / (warp.std(dim=(-2, -1), keepdim=True) + 1e-8)  # [1,2,H,W]
 
@@ -985,14 +1052,22 @@ class HighlightRender(nn.Module):
 
         return S_new
 
-    def update_rgb_with_highlight(self, rgb, H, intensity=1.0):
+    def update_rgb_with_highlight(
+        self, rgb, H, intensity=1.0, light_color=None, mode="over"
+    ):
         """
-        Compose highlight over existing RGB image using H as both intensity and alpha.
+        Compose a specular highlight onto an RGB image.
 
         Args:
             rgb: [B,3,H,W] input RGB image, all values in [0,1]
-            H: [B,1,H,W] single-channel highlight map; both highlight intensity and blending alpha, in [0,1]
+            H: [B,1,H,W] single-channel highlight map in [0,1]
             intensity: scalar or [B]/[B,1,1,1] tensor; scales highlight strength per sample.
+            light_color: optional [B,3] light tint in [0,1] (None = white).
+            mode: "over" (v1) alpha-blends the tint over the image with alpha =
+                  clamp(H * intensity); "additive" (v2) adds the specular
+                  radiance intensity * tint * H per channel and lets the
+                  sensor clip, which produces the saturated cores and the
+                  per-channel colour fringes of real specularities.
 
         Returns:
             [B,3,H,W]: RGB result with highlights composed, values clamped to [0,1].
@@ -1003,11 +1078,19 @@ class HighlightRender(nn.Module):
                 intensity = intensity.view(intensity.shape[0], 1, 1, 1)
             elif intensity.ndim == 2:
                 intensity = intensity.view(intensity.shape[0], 1, 1, 1)
-        # Use H as an alpha map to blend pure white highlight over input rgb, modulated by intensity
+        if light_color is None:
+            tint = torch.ones(
+                (rgb.shape[0], 3, 1, 1), device=rgb.device, dtype=rgb.dtype
+            )
+        else:
+            tint = light_color.to(rgb.dtype).view(-1, 3, 1, 1)
+        if mode == "additive":
+            spec = (H * intensity).clamp_min(0.0) * tint  # [B,3,H,W] radiance
+            return (rgb + spec).clamp(0, 1)
+        # "over": use H as an alpha map to blend the (tinted) highlight over rgb
         alpha = (H * intensity).clamp(0, 1)  # [B,1,H,W]
         alpha_rgb = alpha.expand_as(rgb)  # [B,3,H,W]
-        # Traditional "over" operator: composed = (1-a)*rgb + a*white
-        composed = rgb * (1.0 - alpha_rgb) + alpha_rgb * 1.0
+        composed = rgb * (1.0 - alpha_rgb) + alpha_rgb * tint
         composed = composed.clamp(0, 1)
         return composed
 
@@ -1025,9 +1108,17 @@ class HighlightRender(nn.Module):
         clamp_H=True,
         falloff=0.0,
         concentration=0.0,
+        extra_lights=None,
     ):
         """
         Synthesize specular highlights and build the corresponding Stokes vector.
+
+        extra_lights: optional list of (light_pos [B,3], weight [B]) for
+        additional point lights. Their Blinn-Phong lobes are summed (radiance
+        adds) with the primary lobe *before* per-image normalisation, so a
+        sample can carry several highlights of different size and strength.
+        weight is 1.0 / 0.0 per sample to allow a variable light count in one
+        batched render.
 
         Args:
             rgb_lin: [B,3,H,W] linear RGB (0-1)
@@ -1063,7 +1154,10 @@ class HighlightRender(nn.Module):
             )  # [B,3]
         # 1) Compute viewing and lighting geometry
         v, l, n, nl, nv, light_pos, pcloud = self.compute_viewing_lighting_geometry(
-            depth, normals, K, light_pos #* torch.tensor([-1, -1, 1]).to(device)
+            depth,
+            normals,
+            K,
+            light_pos,  # * torch.tensor([-1, -1, 1]).to(device)
         )
 
         # 2) Compute Blinn-Phong specular lobe with Fresnel modulation
@@ -1076,6 +1170,16 @@ class HighlightRender(nn.Module):
             intensity,
             self.F0,
         )
+        # 2b) Additional point lights (v2): radiance adds, so sum the lobes.
+        if extra_lights:
+            for lp_k, w_k in extra_lights:
+                v_k, l_k, n_k, _, nv_k, _, _ = self.compute_viewing_lighting_geometry(
+                    depth, normals, K, lp_k
+                )
+                H_k = self.compute_blinn_phong_specular(
+                    v_k, l_k, n_k, nv_k, surface_roughness, intensity, self.F0
+                )
+                H = H + H_k * w_k.to(H.dtype).view(-1, 1, 1, 1)
         if clamp_H:
             H = H / (
                 H.amax(dim=(2, 3), keepdim=True).clamp_min(1e-6)
@@ -1106,6 +1210,13 @@ class HighlightRender(nn.Module):
         intensity=10.0,
         highlight_falloff=0.0,
         highlight_density=0.0,
+        # v2 supervision knobs. Defaults reproduce v1 exactly.
+        light_color_jitter=0.0,
+        num_lights=1,
+        light_sampling_ranges=None,
+        composite_mode="over",
+        bloom_sigma=0.0,
+        bloom_strength=0.0,
         # Large contiguous highlight parameters (direct injection into H; see
         # make_large_highlight_mask). large_highlight_prob=0 disables (default).
         large_highlight_prob=0.0,
@@ -1151,6 +1262,13 @@ class HighlightRender(nn.Module):
             highlight_density: Brightness boost (>=0) of the pixels that survive the falloff crop
                                      (float or [min,max]; uniform per sample). Applies a gamma=1/(1+c) curve
                                      to the rescaled band, pushing survivors toward 1. 0 = no boost.
+            light_color_jitter: Max HSV saturation of a random per-sample light tint (0 = white light, v1).
+            num_lights: Number of point lights per sample; int or [min, max] (uniform integer per sample).
+                        Extra lights are sampled with `light_sampling_ranges`
+                        (dict: dist_to_camera, left_right_angle, above_below_angle) and their lobes summed.
+            composite_mode: "over" (v1 alpha blend of white) or "additive" (v2: rgb + intensity*tint*H, clamped).
+            bloom_sigma / bloom_strength: Add bloom_strength * GaussianBlur(H, bloom_sigma) to H (lens PSF /
+                        veiling glare halo around the saturated core). 0 disables.
             # Geometric roughness parameters
             n_blobs: number of blobs
             avg_blob_size: avg diameter (fraction of min(H,W) or pixels)
@@ -1204,9 +1322,7 @@ class HighlightRender(nn.Module):
         surface_roughness = _resolve_highlight_param(
             surface_roughness, B, device, log_uniform=True
         )
-        intensity = _resolve_highlight_param(
-            intensity, B, device, log_uniform=False
-        )
+        intensity = _resolve_highlight_param(intensity, B, device, log_uniform=False)
         # Falloff / edge-hardness: scalar or [min,max] (uniform per-sample). 0 = soft lobe.
         falloff = _resolve_highlight_param(
             highlight_falloff, B, device, log_uniform=False
@@ -1249,6 +1365,8 @@ class HighlightRender(nn.Module):
                 "intensity": intensity,
                 "highlight_falloff": falloff,
                 "highlight_density": concentration,
+                "light_color": torch.ones((B, 3), device=device, dtype=rgb.dtype),
+                "n_lights": torch.zeros((B,), device=device, dtype=torch.long),
             }
             if (
                 return_dataset_highlights
@@ -1259,6 +1377,25 @@ class HighlightRender(nn.Module):
                     rgb,
                     threshold=dataset_highlight_threshold,
                     use_luminance=dataset_highlight_use_luminance,
+                )
+                highlight_region = result["dataset_highlights_soft_mask"] > 0.01
+                if (
+                    dataset_highlight_dilation is not None
+                    and dataset_highlight_dilation > 0
+                ):
+                    highlight_region = (
+                        torch.nn.functional.max_pool2d(
+                            highlight_region.float(),
+                            kernel_size=dataset_highlight_dilation,
+                            stride=1,
+                            padding=dataset_highlight_dilation // 2,
+                        )
+                        > 0
+                    )
+                result["pixel_supervision_mask"] = (~highlight_region).int()
+            if "dataset_highlights_soft_mask" not in result:
+                result["dataset_highlights_soft_mask"] = torch.zeros_like(
+                    result["highlight"]
                 )
             return result
 
@@ -1297,10 +1434,33 @@ class HighlightRender(nn.Module):
         # 3) Synthesize highlights and update Stokes parameters
         # Use dummy pol if not provided for the synthesis function
         pol_input = pol if pol is not None else torch.zeros_like(rgb)
-        
+
         # Light position gets rescaled in relation to the average depth
         light_pos_rescaled = light_pos * depth.mean()
-        
+
+        # v2: additional point lights. Sampled here (same ranges as the primary
+        # light unless `light_sampling_ranges` is given) and summed inside
+        # synthesize_highlight_with_stokes before normalisation.
+        k_max, extra_weights = _resolve_num_lights(num_lights, B, device)
+        extra_lights = []
+        if k_max > 1:
+            ranges = dict(
+                dist_to_camera=(0.3, 1.0),
+                left_right_angle=(-110, 110),
+                above_below_angle=(-90, 90),
+            )
+            if light_sampling_ranges:
+                ranges.update(
+                    {k: v for k, v in light_sampling_ranges.items() if v is not None}
+                )
+            for k in range(k_max - 1):
+                lp_k = (
+                    self.sample_light_source(batch_size=B, device=device, **ranges)
+                    * depth.mean()
+                )
+                extra_lights.append((lp_k, extra_weights[:, k]))
+        n_lights = 1 + extra_weights.sum(dim=1).long()  # [B]
+
         H, H_stokes, H_aop, H_dop, light_pos_random, pcloud, light_dir, view_dir = (
             self.synthesize_highlight_with_stokes(
                 rgb,
@@ -1313,8 +1473,27 @@ class HighlightRender(nn.Module):
                 intensity=intensity,
                 falloff=falloff,
                 concentration=concentration,
+                extra_lights=extra_lights if extra_lights else None,
             )
         )
+
+        # v2: bloom / veiling glare. Real lenses spread a saturated core into a
+        # soft halo; adding a blurred copy of H synthesises that halo so both the
+        # highlight head and the inpainter see (and are graded on) the seam.
+        if (
+            bloom_sigma
+            and bloom_strength
+            and float(bloom_sigma) > 0
+            and float(bloom_strength) > 0
+        ):
+            H = (
+                H + float(bloom_strength) * self.gaussian_blur(H, float(bloom_sigma))
+            ).clamp(0, 1)
+
+        # v2: per-sample light tint (white when light_color_jitter == 0).
+        light_color = sample_light_color(
+            B, light_color_jitter, device, rgb.dtype
+        )  # [B,3]
 
         # 3c) Large contiguous highlights (the morphology the smooth Blinn-Phong
         # lobe never produces). `big` is a domed alpha map; we composite it with its
@@ -1340,10 +1519,18 @@ class HighlightRender(nn.Module):
                 dtype=H.dtype,
             )
 
-        rgb_highlighted = self.update_rgb_with_highlight(rgb, H, intensity=intensity)
+        rgb_highlighted = self.update_rgb_with_highlight(
+            rgb, H, intensity=intensity, light_color=light_color, mode=composite_mode
+        )
         if big is not None:
-            # "over" composite of a white highlight using the blob's own alpha.
-            rgb_highlighted = (rgb_highlighted * (1.0 - big) + big).clamp(0, 1)
+            tint_b = light_color.to(rgb.dtype).view(-1, 3, 1, 1)
+            if composite_mode == "additive":
+                rgb_highlighted = (rgb_highlighted + big * tint_b).clamp(0, 1)
+            else:
+                # "over" composite of the (tinted) highlight using the blob's own alpha.
+                rgb_highlighted = (rgb_highlighted * (1.0 - big) + big * tint_b).clamp(
+                    0, 1
+                )
             H = torch.clamp(torch.maximum(H, big), 0, 1)
 
         # 4) Update scene Stokes parameters with highlight contribution (only if pol provided)
@@ -1364,6 +1551,8 @@ class HighlightRender(nn.Module):
             "intensity": intensity,
             "highlight_falloff": falloff,
             "highlight_density": concentration,
+            "light_color": light_color,
+            "n_lights": n_lights,
         }
 
         # Dataset Highlights are thresholded here
@@ -1381,9 +1570,7 @@ class HighlightRender(nn.Module):
             result["dataset_highlights_soft_mask"] = dataset_highlights_soft_mask
             # Fix: Check soft mask > 0 (or a small epsilon) to respect the original threshold logic.
             # The previous logic (soft > threshold) effectively applied the threshold twice.
-            highlight_region = (
-                dataset_highlights_soft_mask > 0.01
-            )
+            highlight_region = dataset_highlights_soft_mask > 0.01
 
             # 3. Dilate highlights (expand the forbidden area)
             if (
@@ -1410,6 +1597,12 @@ class HighlightRender(nn.Module):
         else:
             result["stokes_highlighted"] = None
 
+        if "dataset_highlights_soft_mask" not in result:
+            result["dataset_highlights_soft_mask"] = torch.zeros_like(
+                result["highlight"]
+            )
+        if "pixel_supervision_mask" not in result:
+            result["pixel_supervision_mask"] = torch.ones_like(result["highlight"])
         return result
 
 

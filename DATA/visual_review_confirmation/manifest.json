@@ -1,0 +1,303 @@
+{
+  "version": 1,
+  "seed": 20260928,
+  "purpose": "visible artifacts and consistency on natural RGB; no hidden-texture claims",
+  "missing_domains": [],
+  "excluded_manifest_sha256": "48032192913823f6946d0ce0916b0ed1b67d959854daa2a64f26efe1cf036f19",
+  "cases": [
+    {
+      "id": "coco_00",
+      "domain": "COCO",
+      "source": "DATA/datasets/COCO/val2017/000000431568.jpg",
+      "sha256": "dd512a1a074f3fb53301620de090c2f0fa22f6b34cd7e3177e465edaaf86245b",
+      "selection": "hash-selected control"
+    },
+    {
+      "id": "coco_01",
+      "domain": "COCO",
+      "source": "DATA/datasets/COCO/val2017/000000420281.jpg",
+      "sha256": "e5d9fb182e1f96f67e9a985acfbadffa8f36e9316e9eb40b152329633c756d80",
+      "selection": "hash-selected control"
+    },
+    {
+      "id": "coco_02",
+      "domain": "COCO",
+      "source": "DATA/datasets/COCO/val2017/000000571264.jpg",
+      "sha256": "a310373f200737f37ab6e24eaca6f9cf54045e801eb112194506472901c97fe2",
+      "selection": "hash-selected control"
+    },
+    {
+      "id": "coco_03",
+      "domain": "COCO",
+      "source": "DATA/datasets/COCO/val2017/000000189828.jpg",
+      "sha256": "fdd53437fe0401dbf1e72ad8301f3a05e5d31856ace04c6b139ee6cff328ead7",
+      "selection": "brightness-rich candidate; not a highlight label"
+    },
+    {
+      "id": "coco_04",
+      "domain": "COCO",
+      "source": "DATA/datasets/COCO/val2017/000000581317.jpg",
+      "sha256": "d66235d037ab2a91917cc74efa41a7acc182904f605bc55f64d6a8df27bc8f66",
+      "selection": "brightness-rich candidate; not a highlight label"
+    },
+    {
+      "id": "coco_05",
+      "domain": "COCO",
+      "source": "DATA/datasets/COCO/val2017/000000255483.jpg",
+      "sha256": "f7c32f14449adb5c7857ab9d4423505ea2c40901dd5a2016dea2b61ad2844bbb",
+      "selection": "brightness-rich candidate; not a highlight label"
+    },
+    {
+      "id": "ade20k_00",
+      "domain": "ADE20K",
+      "source": "DATA/datasets/ADE20K/images/validation/ADE_val_00000395.jpg",
+      "sha256": "d5b2761e1fef99cfc280bb9c4692fc12d7f437b4c88623fa7f723ad8abce8eb8",
+      "selection": "hash-selected control"
+    },
+    {
+      "id": "ade20k_01",
+      "domain": "ADE20K",
+      "source": "DATA/datasets/ADE20K/images/validation/ADE_val_00001754.jpg",
+      "sha256": "c774e093e1f4a7d3cce247e666af50d6224691eb958b208b310244e1fd5c61bb",
+      "selection": "hash-selected control"
+    },
+    {
+      "id": "ade20k_02",
+      "domain": "ADE20K",
+      "source": "DATA/datasets/ADE20K/images/validation/ADE_val_00000705.jpg",
+      "sha256": "82e93233346573077b0122ac9f56a49819f86fe2ed944f086c0abe0bdb8dbfb1",
+      "selection": "hash-selected control"
+    },
+    {
+      "id": "ade20k_03",
+      "domain": "ADE20K",
+      "source": "DATA/datasets/ADE20K/images/validation/ADE_val_00000924.jpg",
+      "sha256": "671bb9f325d3e15a6e4e349faa276db0158d7afdbe183ef6678b4d77d32158a2",
+      "selection": "brightness-rich candidate; not a highlight label"
+    },
+    {
+      "id": "ade20k_04",
+      "domain": "ADE20K",
+      "source": "DATA/datasets/ADE20K/images/validation/ADE_val_00001231.jpg",
+      "sha256": "2ac56f9d53dc07238d3e3fbaf478bc6a75f6705b178bc5fb20867a58ba02b38b",
+      "selection": "brightness-rich candidate; not a highlight label"
+    },
+    {
+      "id": "ade20k_05",
+      "domain": "ADE20K",
+      "source": "DATA/datasets/ADE20K/images/validation/ADE_val_00000582.jpg",
+      "sha256": "71a6676b830edb2d4f8c4e180c5fb4f2a4faac8b3e054e04e1e72356e85473d9",
+      "selection": "brightness-rich candidate; not a highlight label"
+    },
+    {
+      "id": "div2k_00",
+      "domain": "DIV2K",
+      "source": "DATA/datasets/DIV2K/DIV2K_valid_HR/0819.png",
+      "sha256": "fcbc6cb7e7cdb717e94d8c8eaf659d6b2bfa513aa133c0d2c4a8e2aa96092529",
+      "selection": "hash-selected control"
+    },
+    {
+      "id": "div2k_01",
+      "domain": "DIV2K",
+      "source": "DATA/datasets/DIV2K/DIV2K_valid_HR/0801.png",
+      "sha256": "ab5cf6a1cac2d1c2d0792dbd274fd2e53e42118ab6537771a825fd87aa28a60c",
+      "selection": "hash-selected control"
+    },
+    {
+      "id": "div2k_02",
+      "domain": "DIV2K",
+      "source": "DATA/datasets/DIV2K/DIV2K_valid_HR/0822.png",
+      "sha256": "a1d308fd62adecb1ea8b0fa8d0c687c92d3cf0d3358e598c8b97aca1b9cf8ad0",
+      "selection": "hash-selected control"
+    },
+    {
+      "id": "div2k_03",
+      "domain": "DIV2K",
+      "source": "DATA/datasets/DIV2K/DIV2K_valid_HR/0845.png",
+      "sha256": "35416e153d4ffd1f83df1502dca371db2059e818b72c1e3a95fb9a9266b59172",
+      "selection": "brightness-rich candidate; not a highlight label"
+    },
+    {
+      "id": "div2k_04",
+      "domain": "DIV2K",
+      "source": "DATA/datasets/DIV2K/DIV2K_valid_HR/0846.png",
+      "sha256": "eaef63b3b0889ea99559e1e959240393505d9f6d4d5cb7f6a90729b024b4ffb4",
+      "selection": "brightness-rich candidate; not a highlight label"
+    },
+    {
+      "id": "div2k_05",
+      "domain": "DIV2K",
+      "source": "DATA/datasets/DIV2K/DIV2K_valid_HR/0823.png",
+      "sha256": "8db26bddf2ac9975e5227be3eb1180f6377145eee5dca1e421100014cbd7ef6e",
+      "selection": "brightness-rich candidate; not a highlight label"
+    },
+    {
+      "id": "dtd_00",
+      "domain": "DTD",
+      "source": "DATA/datasets/DTD/test/stained__stained_0091.jpg",
+      "sha256": "e321fe2679edd3cf5db92d381838c26d46c430922ee1a286a75496e767b9a171",
+      "selection": "hash-selected control"
+    },
+    {
+      "id": "dtd_01",
+      "domain": "DTD",
+      "source": "DATA/datasets/DTD/test/cobwebbed__cobwebbed_0154.jpg",
+      "sha256": "2a825720947e1bd8bbfd0e564df5c77c185ef75a3d40a68b81da20d66e10888c",
+      "selection": "hash-selected control"
+    },
+    {
+      "id": "dtd_02",
+      "domain": "DTD",
+      "source": "DATA/datasets/DTD/test/waffled__waffled_0107.jpg",
+      "sha256": "4952f74b13120052f459d5ed6e6ec14cffaa3bf2f9d0f8ee43423902d7666a47",
+      "selection": "hash-selected control"
+    },
+    {
+      "id": "dtd_03",
+      "domain": "DTD",
+      "source": "DATA/datasets/DTD/test/lined__lined_0047.jpg",
+      "sha256": "63c6389a15812aac9a140e257888a355e9d67774ba0d42c25189d1544e27c6b2",
+      "selection": "brightness-rich candidate; not a highlight label"
+    },
+    {
+      "id": "dtd_04",
+      "domain": "DTD",
+      "source": "DATA/datasets/DTD/test/frilly__frilly_0058.jpg",
+      "sha256": "fe4762f179616b4fd0966aaa6cdf43329df40f9f89ec6e4c321eb14462057513",
+      "selection": "brightness-rich candidate; not a highlight label"
+    },
+    {
+      "id": "dtd_05",
+      "domain": "DTD",
+      "source": "DATA/datasets/DTD/test/smeared__smeared_0046.jpg",
+      "sha256": "fa4f103e1ccddcbeb3af5182fd1819e600ae9f7ac1e4c2bc43ef26674aae302b",
+      "selection": "brightness-rich candidate; not a highlight label"
+    },
+    {
+      "id": "flickr2k_00",
+      "domain": "FLICKR2K",
+      "source": "DATA/datasets/FLICKR2K_EXPANDED/val/001919.png",
+      "sha256": "bf22702eac2fa747f0365f21e492a02226d9c25b209581690e93f5882bf2b702",
+      "selection": "hash-selected control"
+    },
+    {
+      "id": "flickr2k_01",
+      "domain": "FLICKR2K",
+      "source": "DATA/datasets/FLICKR2K_EXPANDED/val/000994.png",
+      "sha256": "c72215a3339d50760b265898fbfbd3a3aaed5e7ee5de2080a5336a898eaa1a59",
+      "selection": "hash-selected control"
+    },
+    {
+      "id": "flickr2k_02",
+      "domain": "FLICKR2K",
+      "source": "DATA/datasets/FLICKR2K_EXPANDED/val/001210.png",
+      "sha256": "c092650fb6d213fb718a577523ffcfea3e6f333701453b87ca84f4a9f7a9b108",
+      "selection": "hash-selected control"
+    },
+    {
+      "id": "flickr2k_03",
+      "domain": "FLICKR2K",
+      "source": "DATA/datasets/FLICKR2K_EXPANDED/val/000985.png",
+      "sha256": "3fefc8f86824d69305a97c6866787c6927e3bd39b4425747eb3076af11cca8ba",
+      "selection": "brightness-rich candidate; not a highlight label"
+    },
+    {
+      "id": "flickr2k_04",
+      "domain": "FLICKR2K",
+      "source": "DATA/datasets/FLICKR2K_EXPANDED/val/002272.png",
+      "sha256": "6bd501f99fc43604782236f377f31d5086d58fb09886094848b00e4b2d1a52ee",
+      "selection": "brightness-rich candidate; not a highlight label"
+    },
+    {
+      "id": "flickr2k_05",
+      "domain": "FLICKR2K",
+      "source": "DATA/datasets/FLICKR2K_EXPANDED/val/000684.png",
+      "sha256": "bd7bcc21f2c86511bb597a1528303190c91682ab49de0a1772785e7b0dc62d52",
+      "selection": "brightness-rich candidate; not a highlight label"
+    },
+    {
+      "id": "openimages_00",
+      "domain": "OPENIMAGES",
+      "source": "DATA/datasets/OPENIMAGESV7_EXPANDED/validation/4b523b5b89444fcf.jpg",
+      "sha256": "19e9ee7c01ee9d432b77d216eb2e5ba5860d98c9141c13d277b9bd3bc77eb20d",
+      "selection": "hash-selected control"
+    },
+    {
+      "id": "openimages_01",
+      "domain": "OPENIMAGES",
+      "source": "DATA/datasets/OPENIMAGESV7_EXPANDED/validation/f4e5504ddb45990e.jpg",
+      "sha256": "8ff70e8743efb600ee49ffccace462585431d5565942403a691eaaad85ab0a45",
+      "selection": "hash-selected control"
+    },
+    {
+      "id": "openimages_02",
+      "domain": "OPENIMAGES",
+      "source": "DATA/datasets/OPENIMAGESV7_EXPANDED/validation/8157a28a69989c71.jpg",
+      "sha256": "ea36874e7af90a57abde873ab1a86c2443d3f0e4fde014f99a5d6e336f32c484",
+      "selection": "hash-selected control"
+    },
+    {
+      "id": "openimages_03",
+      "domain": "OPENIMAGES",
+      "source": "DATA/datasets/OPENIMAGESV7_EXPANDED/validation/7f79ec8b2e5b0181.jpg",
+      "sha256": "1fbf4248b4f66c7f2af5765e7341187c9be6b9f869619f6fd577a93b57d1d630",
+      "selection": "brightness-rich candidate; not a highlight label"
+    },
+    {
+      "id": "openimages_04",
+      "domain": "OPENIMAGES",
+      "source": "DATA/datasets/OPENIMAGESV7_EXPANDED/validation/95ec60c0a5e4ae6b.jpg",
+      "sha256": "fe7bdddc320c641103921a44b885196ccedaaaf2de78ff69066275499118a67f",
+      "selection": "brightness-rich candidate; not a highlight label"
+    },
+    {
+      "id": "openimages_05",
+      "domain": "OPENIMAGES",
+      "source": "DATA/datasets/OPENIMAGESV7_EXPANDED/validation/6a81bb44691cbc5b.jpg",
+      "sha256": "bdf88ee3c4149f038d341c0ddae9b799892b0caa27095aaba8bd34f7f28168d4",
+      "selection": "brightness-rich candidate; not a highlight label"
+    },
+    {
+      "id": "places_hr_00",
+      "domain": "PLACES_HR",
+      "source": "DATA/datasets/PLACES365_HR/val/Places365_val_00001110.jpg",
+      "sha256": "2867e28505762522570ea4de5abb3ed5998c4490a406b1a22783f3d2f381dd74",
+      "selection": "hash-selected control"
+    },
+    {
+      "id": "places_hr_01",
+      "domain": "PLACES_HR",
+      "source": "DATA/datasets/PLACES365_HR/val/Places365_val_00001441.jpg",
+      "sha256": "791f3b8b6fc5edf17b37a602708853cfcea0c1f2aeca603baf7ffeea1bb64285",
+      "selection": "hash-selected control"
+    },
+    {
+      "id": "places_hr_02",
+      "domain": "PLACES_HR",
+      "source": "DATA/datasets/PLACES365_HR/val/Places365_val_00001950.jpg",
+      "sha256": "43a74e47febf7c4d66bfb6c22f5fdd4e942be3d8b89805dde748cf4d01e48436",
+      "selection": "hash-selected control"
+    },
+    {
+      "id": "places_hr_03",
+      "domain": "PLACES_HR",
+      "source": "DATA/datasets/PLACES365_HR/val/Places365_val_00000249.jpg",
+      "sha256": "3bb9f93dc8dce13f98e4e576b2ca40df58978bf51165de24a0ec9553ddc937bd",
+      "selection": "brightness-rich candidate; not a highlight label"
+    },
+    {
+      "id": "places_hr_04",
+      "domain": "PLACES_HR",
+      "source": "DATA/datasets/PLACES365_HR/val/Places365_val_00001802.jpg",
+      "sha256": "2d9f818e5be059d9e3cd4bba24919470a95503b81417dc3502cdecdeaf5b3467",
+      "selection": "brightness-rich candidate; not a highlight label"
+    },
+    {
+      "id": "places_hr_05",
+      "domain": "PLACES_HR",
+      "source": "DATA/datasets/PLACES365_HR/val/Places365_val_00000749.jpg",
+      "sha256": "08c9875e8668b437c5a6af0524c5087829d78a27799935daab7825ab798abbfb",
+      "selection": "brightness-rich candidate; not a highlight label"
+    }
+  ]
+}

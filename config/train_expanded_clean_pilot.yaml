@@ -1,0 +1,6 @@
+BASE_CONFIG: train_expanded_prior_pilot.yaml
+parameters:
+  TRAIN_CLEAN_PROBABILITY:
+    value: 0.25
+  NOTES:
+    value: "expanded-prior-residual-25pct-clean-batches-frozen-decoder-2048-draws-dilation15"

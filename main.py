@@ -4,7 +4,9 @@ from dotenv import load_dotenv
 load_dotenv()
 import argparse
 import os
+import random
 import time
+import numpy as np
 import torch
 import torch.distributed as dist
 
@@ -163,7 +165,11 @@ def run_pipeline(mode: str = "train", config: Optional[Dict[str, Any]] = None) -
         cwd = os.getcwd()
         basename = os.path.basename(path)
         for dir_name in ("", "config", "configs"):
-            candidate = os.path.join(cwd, dir_name, basename) if dir_name else os.path.join(cwd, basename)
+            candidate = (
+                os.path.join(cwd, dir_name, basename)
+                if dir_name
+                else os.path.join(cwd, basename)
+            )
             if os.path.isfile(candidate):
                 return candidate
         return path  # let load_and_process_config raise FileNotFoundError
@@ -176,6 +182,14 @@ def run_pipeline(mode: str = "train", config: Optional[Dict[str, Any]] = None) -
         unknown_args=unknown,
         boot_mode=args.boot,
     )
+    if config.get("SEED") is not None:
+        seed = int(config["SEED"])
+        random.seed(seed)
+        np.random.seed(seed)
+        torch.manual_seed(seed)
+        torch.backends.cudnn.benchmark = False
+        torch.backends.cudnn.deterministic = True
+        logger.info(f"Random seed: {seed}")
     # Optionally override DISTRIBUTE from CLI (--ddp, --dp, --single / --singlegpu)
     if args.ddp:
         config["DISTRIBUTE"] = DISTRIBUTE_DDP
@@ -250,7 +264,8 @@ def run_pipeline(mode: str = "train", config: Optional[Dict[str, Any]] = None) -
                 )
 
                 resume_info = get_resume_info(
-                    args.resume_run, initialize.device_and_directories(config)["runs_dir"]
+                    args.resume_run,
+                    initialize.device_and_directories(config)["runs_dir"],
                 )
                 if resume_info is None:
                     logger.error(
@@ -268,6 +283,7 @@ def run_pipeline(mode: str = "train", config: Optional[Dict[str, Any]] = None) -
                     return
 
                 resume_wandb_run_id = checkpoint_data.get("wandb_run_id", None)
+                resume_mlcp_run_id = checkpoint_data.get("mlcp_run_id", None)
 
                 # Initialize engine in resume mode so that:
                 # - Existing run directories are reused (no new RUN_DIR is created)
@@ -279,6 +295,7 @@ def run_pipeline(mode: str = "train", config: Optional[Dict[str, Any]] = None) -
                     no_wandb=config.get("NO_WANDB", False),
                     notes=config.get("NOTES", ""),
                     resume_run_id=resume_wandb_run_id,
+                    mlcp_resume_id=resume_mlcp_run_id,
                     will_resume=True,
                     resume_info=resume_info,
                     rank=ddp_rank,
@@ -295,9 +312,7 @@ def run_pipeline(mode: str = "train", config: Optional[Dict[str, Any]] = None) -
                     dist.all_reduce(sync_tensor, op=dist.ReduceOp.MIN)
                     resume_ok = sync_tensor.item() == 1
                 if not resume_ok:
-                    logger.info(
-                        "Failed to resume training. Exiting.", context="RESUME"
-                    )
+                    logger.info("Failed to resume training. Exiting.", context="RESUME")
                     return
 
                 # Train the model (will start from the correct epoch)
@@ -311,10 +326,9 @@ def run_pipeline(mode: str = "train", config: Optional[Dict[str, Any]] = None) -
                 engine.test()
 
             else:
-                
                 # Create datasets for training
                 dataset = create_datasets_from_config(config)
-                
+
                 # Normal training (new run)
                 # Create model
                 model = create_model_from_config(config, DEVICE)

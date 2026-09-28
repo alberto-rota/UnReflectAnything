@@ -6,6 +6,7 @@ wrapper classes for default values—they forward DATASET_DEFAULTS automatically
 Add a new dataset by adding an entry to DATASET_DEFAULTS; a wrapper class is
 optional and only needed if you set CLASS in config for custom behavior.
 """
+
 from typing import Dict, Any
 from dataset.unreflectdataset import UnReflectAnything_Dataset
 
@@ -32,7 +33,9 @@ _GENERIC = {
 }
 
 
-def _identity_kwargs_for(dataset_name: str, overrides: Dict[str, Any] = None) -> Dict[str, Any]:
+def _identity_kwargs_for(
+    dataset_name: str, overrides: Dict[str, Any] = None
+) -> Dict[str, Any]:
     """Build identity kwargs from DATASET_DEFAULTS (and optional overrides). Single source of truth is the dict."""
     out = dict(_GENERIC)
     out["root_dir"] = f"$DATASET_DIR/{dataset_name}/"
@@ -104,11 +107,6 @@ DATASET_DEFAULTS: Dict[str, Dict[str, Any]] = {
         "RGB_DIR_NAME": "rgb",
         "RGB_EXT": ".jpg",
     },
-    "OPENIMAGESV7": {
-        "ROOT_DIR": "$DATASET_DIR/OPENIMAGESV7/",
-        "RGB_DIR_NAME": "rgb",
-        "RGB_EXT": ".jpg",
-    },
     "ENDOSYNTH": {
         "ROOT_DIR": "$DATASET_DIR/ENDOSYNTH/",
         "RGB_DIR_NAME": "rgb",
@@ -120,18 +118,89 @@ DATASET_DEFAULTS: Dict[str, Dict[str, Any]] = {
         "HIGHLIGHT_DIR_NAME": "highlight",
         "LOAD_HIGHLIGHT": True,
         "RGB_EXT": ".png",
-        
     },
-    
+    # ---- v2 additions -------------------------------------------------------
+    # General-domain "in the wild" photographs. UnReflectAnything is a generic
+    # highlight remover, so these carry most of the v2 epoch mix (see
+    # DATASET_SAMPLING in config/train_v2.yaml). Each expects the standard
+    # download layout: <ROOT_DIR>/<split folder>/*.jpg, where the split folder is
+    # the scene (RGB_DIR_NAME "." = images live directly in the scene folder).
+    "COCO": {  # train2017/, val2017/
+        "ROOT_DIR": "$DATASET_DIR/COCO/",
+        "RGB_DIR_NAME": ".",
+        "RGB_EXT": ".jpg",
+    },
+    "ADE20K": {  # images/training/, images/validation/ -> point ROOT_DIR at ADE20K/images/
+        "ROOT_DIR": "$DATASET_DIR/ADE20K/images/",
+        "RGB_DIR_NAME": ".",
+        "RGB_EXT": ".jpg",
+    },
+    "PLACES365": {  # train/, val/ (flattened per split)
+        "ROOT_DIR": "$DATASET_DIR/PLACES365/",
+        "RGB_DIR_NAME": ".",
+        "RGB_EXT": ".jpg",
+    },
+    "DIV2K": {  # DIV2K_train_HR/, DIV2K_valid_HR/ (high-resolution, clean photos)
+        "ROOT_DIR": "$DATASET_DIR/DIV2K/",
+        "RGB_DIR_NAME": ".",
+        "RGB_EXT": ".png",
+    },
+    "FLICKR2K": {  # Flickr2K_HR/
+        "ROOT_DIR": "$DATASET_DIR/FLICKR2K/",
+        "RGB_DIR_NAME": ".",
+        "RGB_EXT": ".png",
+    },
+    # Endoscopy (laparoscopic / colonoscopy) frames: one domain among many, kept
+    # because specular highlights there are the largest and most frequent.
+    "HAMLYN": {
+        "ROOT_DIR": "$DATASET_DIR/HAMLYN/",
+        "RGB_DIR_NAME": "image01",  # rectified left frames, one folder per sequence
+        "RGB_EXT": ".jpg",
+    },
+    "CHOLECSEG8K": {
+        "ROOT_DIR": "$DATASET_DIR/CHOLECSEG8K/",
+        "RGB_DIR_NAME": "rgb",
+        "RGB_EXT": ".png",
+    },
+    "C3VD": {
+        "ROOT_DIR": "$DATASET_DIR/C3VD/",
+        "RGB_DIR_NAME": "color",
+        "RGB_EXT": ".png",
+    },
+    # Photorealistic synthetic indoor scenes: highlight-free renders make ideal
+    # clean backgrounds for the synthetic-specularity supervision. This is the
+    # layout written by scripts/expand_datasets.py: <split>/<scene>/rgb/*.png.
+    "HYPERSIM": {
+        "ROOT_DIR": "$DATASET_DIR/HYPERSIM/",
+        "RGB_DIR_NAME": "rgb",
+        "RGB_EXT": ".png",
+    },
+    "KVASIRSEG": {
+        "ROOT_DIR": "$DATASET_DIR/KVASIRSEG/",
+        "RGB_DIR_NAME": ".",
+        "RGB_EXT": ".jpg",
+    },
+    # Generic image folder: point ROOT_DIR at any directory. Scenes are its
+    # sub-directories (images directly inside them, RGB_DIR_NAME "."), or the
+    # directory itself when it holds images directly. Lets users train on their
+    # own frames without touching this file.
+    "IMAGEFOLDER": {
+        "ROOT_DIR": "$DATASET_DIR/IMAGEFOLDER/",
+        "RGB_DIR_NAME": ".",
+        "RGB_EXT": ".jpg",
+    },
 }
+
 
 # Wrapper classes (optional; only used when CLASS is set in config). They read from DATASET_DEFAULTS.
 def _make_wrapper(dataset_key: str):
     """Factory: class that forwards DATASET_DEFAULTS[dataset_key] + kwargs to base."""
+
     class _Cls(UnReflectAnything_Dataset):
         def __init__(self, **kwargs) -> None:
             identity = _identity_kwargs_for(dataset_key)
             super().__init__(**{**identity, **kwargs})
+
     _Cls.__name__ = f"{dataset_key}_Dataset"
     return _Cls
 
@@ -146,6 +215,17 @@ CHOLEC80_Dataset = _make_wrapper("CHOLEC80")
 PSD_Dataset = _make_wrapper("PSD")
 SUNRGBD_Dataset = _make_wrapper("SUNRGBD")
 SCANNET_Dataset = _make_wrapper("SCANNET")
-OPENIMAGESV7_Dataset = _make_wrapper("OPENIMAGESV7")
 ENDOSYNTH_Dataset = _make_wrapper("ENDOSYNTH")
 SHIQ_Dataset = _make_wrapper("SHIQ")
+COCO_Dataset = _make_wrapper("COCO")
+ADE20K_Dataset = _make_wrapper("ADE20K")
+PLACES365_Dataset = _make_wrapper("PLACES365")
+DIV2K_Dataset = _make_wrapper("DIV2K")
+FLICKR2K_Dataset = _make_wrapper("FLICKR2K")
+HAMLYN_Dataset = _make_wrapper("HAMLYN")
+CHOLECSEG8K_Dataset = _make_wrapper("CHOLECSEG8K")
+C3VD_Dataset = _make_wrapper("C3VD")
+HYPERSIM_Dataset = _make_wrapper("HYPERSIM")
+
+KVASIRSEG_Dataset = _make_wrapper("KVASIRSEG")
+IMAGEFOLDER_Dataset = _make_wrapper("IMAGEFOLDER")

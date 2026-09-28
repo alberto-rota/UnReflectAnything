@@ -21,6 +21,7 @@ DATA/results/
 results/
 DATA/runs_backups/
 DATA/datasets/
+DATA/visual_review_v*/
 # -----------------------------------------------------------------------------------------
 
 # -----------------------------------------------------------------------------------------
@@ -52,6 +53,7 @@ docs/
 .sbatch_scripts
 *.md 
 !README.md
+!CHANGELOG.md
 mgmt/
 wiki/
 huggingface/

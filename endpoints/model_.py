@@ -129,6 +129,7 @@ class UnReflectModel(_nn_module_base()):
         import torch
         from ._shared import _resolve_device
         from ._model_builder import create_model_from_config_minimal
+
         # ── 1. Resolve target device ──────────────────────────────────
         torch_device = torch.device(_resolve_device(device))
 
@@ -153,7 +154,9 @@ class UnReflectModel(_nn_module_base()):
         model_config = self._resolve_config(config, config_path, checkpoint, verbose)
 
         # ── 4. Build model architecture (no utilities/engine imports) ──
-        inner = create_model_from_config_minimal(model_config, torch_device, verbose=verbose)
+        inner = create_model_from_config_minimal(
+            model_config, torch_device, verbose=verbose
+        )
 
         # ── 5. Load pretrained weights (skipped when pretrained=False) ─
         if pretrained:
@@ -167,15 +170,18 @@ class UnReflectModel(_nn_module_base()):
         # ── 5. Register submodule & cache metadata ────────────────────
         self._model = inner
         self._device = torch_device
+        self._inpaint_feed_raw_mask = bool(
+            model_config.get("INPAINT_FEED_RAW_MASK", False)
+        )
+        self._verbose = verbose
+        self._diffusion_backend = None
 
         # Read the spatial size the encoder expects (e.g. 448)
         encoder_cfg = self._model.dinov3.config
         self.image_size = getattr(
             encoder_cfg,
             "image_size",
-            encoder_cfg.get("image_size", 448)
-            if hasattr(encoder_cfg, "get")
-            else 448,
+            encoder_cfg.get("image_size", 448) if hasattr(encoder_cfg, "get") else 448,
         )
 
     # ------------------------------------------------------------------
@@ -225,7 +231,9 @@ class UnReflectModel(_nn_module_base()):
         if embedded is not None:
             sanitized = UnReflectModel._sanitize_embedded_config(embedded, verbose)
             if verbose:
-                print("Built architecture from the checkpoint's embedded training config.")
+                print(
+                    "Built architecture from the checkpoint's embedded training config."
+                )
             return load_config_minimal(config=sanitized)
 
         # 4. Packaged pretrained_config.yaml (fallback).
@@ -251,7 +259,9 @@ class UnReflectModel(_nn_module_base()):
         from ._model_builder import load_config_minimal
 
         try:
-            cfg = load_config_minimal(config_path=UnReflectModel._packaged_config_path())
+            cfg = load_config_minimal(
+                config_path=UnReflectModel._packaged_config_path()
+            )
             enc = cfg.MODEL.RGB_ENCODER.ENCODER
             return enc if isinstance(enc, str) and enc else None
         except Exception:
@@ -294,7 +304,11 @@ class UnReflectModel(_nn_module_base()):
         """
         import copy
 
-        cfg = embedded.toDict() if hasattr(embedded, "toDict") else copy.deepcopy(dict(embedded))
+        cfg = (
+            embedded.toDict()
+            if hasattr(embedded, "toDict")
+            else copy.deepcopy(dict(embedded))
+        )
         model = cfg.get("MODEL")
         if not isinstance(model, dict):
             return cfg
@@ -396,9 +410,7 @@ class UnReflectModel(_nn_module_base()):
 
         for prefix in ("module.", "model.", "_model."):
             if all(k.startswith(prefix) for k in ckpt_keys):
-                state_dict = {
-                    k.removeprefix(prefix): v for k, v in state_dict.items()
-                }
+                state_dict = {k.removeprefix(prefix): v for k, v in state_dict.items()}
                 if verbose:
                     print(f"Stripped '{prefix}' prefix from state-dict keys.")
                 break
@@ -421,10 +433,17 @@ class UnReflectModel(_nn_module_base()):
         self,
         images: "Tensor",
         threshold: float = 0.3,
-        dilation = 40,
+        dilation=40,
         inpaint_mask_override: Optional["Tensor"] = None,
         return_dict: bool = False,
         composite: bool = False,
+        mode: str = "feedforward",
+        diffusion_model_id: Optional[str] = None,
+        diffusion_steps: int = 30,
+        diffusion_guidance_scale: float = 7.5,
+        diffusion_prompt: Optional[str] = None,
+        diffusion_negative_prompt: Optional[str] = None,
+        diffusion_seed: Optional[int] = None,
     ) -> Union["Tensor", Dict[str, "Tensor"]]:
         """Run inference on a batch of RGB images.
 
@@ -437,6 +456,10 @@ class UnReflectModel(_nn_module_base()):
             composite: If ``True``, blend the predicted diffuse with the input
                 RGB at non-mask pixels using the model's predicted highlight
                 mask. Guarantees pixel-perfect identity outside the mask.
+            mode: ``"feedforward"`` (default) runs the deterministic model.
+                ``"diffusion"`` uses its predicted mask with a lazy-loaded
+                pretrained latent-diffusion inpainter; it can hallucinate within
+                the mask but still preserves all unmasked input pixels exactly.
 
         Returns:
             ``[B, 3, H, W]`` diffuse tensor (clamped to [0, 1]), or the full
@@ -457,10 +480,12 @@ class UnReflectModel(_nn_module_base()):
             "rgb": rgb_in,
             "inpaint_mask_threshold": threshold,
             "inpaint_mask_dilation": dilation,
+            "inpaint_feed_raw_mask": self._inpaint_feed_raw_mask,
         }
         if inpaint_mask_override is not None:
             batch["inpaint_mask_override"] = inpaint_mask_override.to(
-                device=self._device, dtype=torch.float32,
+                device=self._device,
+                dtype=torch.float32,
             )  # [B,1,H,W]
 
         # Inference (always in eval / no-grad)
@@ -473,17 +498,58 @@ class UnReflectModel(_nn_module_base()):
         highlight = out.get("highlight")  # [B,1,H,W]
         diffuse = diffuse.clamp(0.0, 1.0)  # [B,3,H,W]
 
-        if composite:
-            m = out.get("highlight_mask")  # [B,1,H,W] dilated pixel mask
-            if m is not None:
-                m = F.avg_pool2d(m.float(), kernel_size=5, stride=1, padding=2)
-                m = m.clamp(0.0, 1.0)
-                if m.shape[-2:] != diffuse.shape[-2:]:
-                    m = F.interpolate(
-                        m, size=diffuse.shape[-2:], mode="bilinear", align_corners=False
-                    )
-                diffuse = diffuse * m + rgb_in * (1.0 - m)
-                diffuse = diffuse.clamp(0.0, 1.0)
+        normalized_mode = mode.lower().replace("-", "_")
+        if normalized_mode in {"feedforward", "feed_forward"}:
+            if composite:
+                m = out.get("highlight_mask")  # [B,1,H,W] dilated pixel mask
+                if m is not None:
+                    m = F.avg_pool2d(m.float(), kernel_size=5, stride=1, padding=2)
+                    m = m.clamp(0.0, 1.0)
+                    if m.shape[-2:] != diffuse.shape[-2:]:
+                        m = F.interpolate(
+                            m,
+                            size=diffuse.shape[-2:],
+                            mode="bilinear",
+                            align_corners=False,
+                        )
+                    diffuse = diffuse * m + rgb_in * (1.0 - m)
+                    diffuse = diffuse.clamp(0.0, 1.0)
+        elif normalized_mode in {"diffusion", "latent_diffusion"}:
+            m = out.get("highlight_mask")
+            if m is None:
+                raise KeyError(
+                    "Diffusion mode requires the model's highlight_mask output."
+                )
+            if m.shape[-2:] != rgb_in.shape[-2:]:
+                m = F.interpolate(m.float(), size=rgb_in.shape[-2:], mode="nearest")
+            model_id = diffusion_model_id
+            if self._diffusion_backend is None or (
+                model_id is not None and self._diffusion_backend.model_id != model_id
+            ):
+                from .diffusion_ import (
+                    DEFAULT_DIFFUSION_MODEL,
+                    LatentDiffusionInpainter,
+                )
+
+                self._diffusion_backend = LatentDiffusionInpainter(
+                    model_id or DEFAULT_DIFFUSION_MODEL,
+                    self._device,
+                    verbose=self._verbose,
+                )
+            diffusion = self._diffusion_backend.inpaint(
+                rgb_in,
+                m,
+                steps=diffusion_steps,
+                guidance_scale=diffusion_guidance_scale,
+                prompt=diffusion_prompt,
+                negative_prompt=diffusion_negative_prompt,
+                seed=diffusion_seed,
+            )
+            # Diffusion is generative only inside the predicted highlight hole.
+            diffuse = diffusion * m + rgb_in * (1.0 - m)
+            out["diffusion"] = diffusion
+        else:
+            raise ValueError("mode must be 'feedforward' or 'diffusion'")
 
         if return_dict:
             out["diffuse"] = diffuse

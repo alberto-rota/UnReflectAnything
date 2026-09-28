@@ -16,6 +16,40 @@ import yaml
 from dotmap import DotMap
 
 
+def _merge_config(base: dict, overrides: dict) -> dict:
+    """Merge nested config values without importing the training config stack."""
+    merged = dict(base)
+    for key, value in overrides.items():
+        if isinstance(merged.get(key), dict) and isinstance(value, dict):
+            merged[key] = _merge_config(merged[key], value)
+        else:
+            merged[key] = value
+    return merged
+
+
+def _load_config_yaml(path: Path) -> dict:
+    """Load a config and its optional local base before flattening parameters."""
+    with open(path, "r") as f:
+        config_yaml = yaml.safe_load(f)
+    if not isinstance(config_yaml, dict):
+        raise ValueError(f"Invalid config file: {path}")
+    base_name = config_yaml.get("BASE_CONFIG")
+    if not base_name:
+        return config_yaml
+    base_path = (path.parent / str(base_name)).resolve()
+    if base_path == path.resolve():
+        raise ValueError(f"Config cannot inherit from itself: {path}")
+    base = _load_config_yaml(base_path)
+    base_params = base.get("parameters", base)
+    parameters = dict(base_params)
+    replace = set(config_yaml.get("REPLACE_PARAMETERS", []))
+    for key, value in config_yaml.get("parameters", {}).items():
+        parameters[key] = (
+            value if key in replace else _merge_config(parameters.get(key, {}), value)
+        )
+    return {"parameters": parameters}
+
+
 def load_config_minimal(
     config: Optional[Union[dict, Any]] = None,
     config_path: Optional[Union[str, Path]] = None,
@@ -36,8 +70,7 @@ def load_config_minimal(
         return out
 
     path = Path(config_path).expanduser().resolve()
-    with open(path, "r") as f:
-        config_yaml = yaml.safe_load(f)
+    config_yaml = _load_config_yaml(path)
     parameters = config_yaml.get("parameters", config_yaml)
     config_dict = {
         k: v.get("value") if isinstance(v, dict) else v
@@ -179,8 +212,33 @@ def create_model_from_config_minimal(
             "local_prior_weight": token_inpainter_config.get("LOCAL_PRIOR_WEIGHT", 0.5),
             "local_prior_kernel": token_inpainter_config.get("LOCAL_PRIOR_KERNEL", 5),
             "seed_noise_std": token_inpainter_config.get("SEED_NOISE_STD", 0.01),
+            # Keep the packaged model identical to the training-time one.
+            "prior_fill_iters": token_inpainter_config.get(
+                "PRIOR_FILL_ITERS", config.get("PRIOR_FILL_ITERS", 1)
+            ),
+            "use_layer_embedding": bool(
+                token_inpainter_config.get("USE_LAYER_EMBEDDING", False)
+            ),
+            "predict_prior_residual": bool(
+                token_inpainter_config.get("PREDICT_PRIOR_RESIDUAL", False)
+            ),
+            "num_layers": len(
+                model_config.get("RGB_ENCODER", {}).get(
+                    "RETURN_SELECTED_LAYERS", [3, 6, 9, 12]
+                )
+            ),
         }
         model_kwargs["token_inpainter_cfg"] = token_inpainter_cfg
+        model_kwargs["detach_inpainted_tokens_for_decoder"] = model_config.get(
+            "DETACH_INPAINTED_TOKENS_FOR_DECODER", True
+        )
+        pixel_refiner_config = model_config.get("PIXEL_REFINER", {})
+        model_kwargs["pixel_refiner_cfg"] = {
+            "enabled": bool(pixel_refiner_config.get("ENABLED", False)),
+            "channels": pixel_refiner_config.get("CHANNELS", 48),
+            "depth": pixel_refiner_config.get("DEPTH", 4),
+            "residual_scale": pixel_refiner_config.get("RESIDUAL_SCALE", 0.25),
+        }
 
     model = model_class(**model_kwargs).to(device)
     if verbose:

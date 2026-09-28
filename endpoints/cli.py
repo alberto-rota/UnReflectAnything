@@ -25,6 +25,7 @@ def _config_path() -> Path | None:
             return p
     try:
         from importlib.resources import files
+
         pkg = files("unreflectanything")
         p = pkg / "assets" / "cli_messages.json"
         if p.is_file():
@@ -79,6 +80,7 @@ def _print_subcommand_startup_message(subcommand: str | None) -> None:
                     # Fallback: package assets (e.g. unreflectanything/assets/project_ascii_banner.txt)
                     try:
                         from importlib.resources import files
+
                         pkg = files("unreflectanything")
                         fallback = pkg / "assets" / Path(banner).name
                         if fallback.is_file():
@@ -121,6 +123,13 @@ def _run_inference(args: argparse.Namespace) -> None:
         verbose=args.verbose,
         show_progress=True,
         composite=args.composite,
+        mode=args.mode,
+        diffusion_model_id=args.diffusion_model,
+        diffusion_steps=args.diffusion_steps,
+        diffusion_guidance_scale=args.diffusion_guidance_scale,
+        diffusion_prompt=args.diffusion_prompt,
+        diffusion_negative_prompt=args.diffusion_negative_prompt,
+        diffusion_seed=args.diffusion_seed,
     )
 
 
@@ -363,9 +372,11 @@ def _run_completion(args: argparse.Namespace) -> None:
     try:
         from importlib.resources import files
         from rich import print
+
         pkg = files("unreflectanything")
     except Exception:
         import importlib.resources
+
         pkg = importlib.resources.files("unreflectanything")
 
     shell = (args.shell or "").strip().lower()
@@ -373,27 +384,37 @@ def _run_completion(args: argparse.Namespace) -> None:
         shell = os.environ.get("SHELL", "bash").split("/")[-1]
 
     is_zsh = "zsh" in shell
-    rc_file = Path("~/.zshrc").expanduser() if is_zsh else Path("~/.bashrc").expanduser()
+    rc_file = (
+        Path("~/.zshrc").expanduser() if is_zsh else Path("~/.bashrc").expanduser()
+    )
     asset_file = "unreflect-completion.zsh" if is_zsh else "unreflect-completion.bash"
     path = pkg / "assets" / asset_file
 
     # If stdout is a TTY, offer to install (append to RC)
     if sys.stdout.isatty():
         # Guard so that if the package is uninstalled, sourcing RC does not show "command not found"
-        source_line = f'source <(unreflectanything completion {shell})'
-        guarded_line = f'command -v unreflectanything &>/dev/null && {source_line}'
-        block = f"\n# UnReflectAnything completion (no-op if uninstalled)\n{guarded_line}\n"
+        source_line = f"source <(unreflectanything completion {shell})"
+        guarded_line = f"command -v unreflectanything &>/dev/null && {source_line}"
+        block = (
+            f"\n# UnReflectAnything completion (no-op if uninstalled)\n{guarded_line}\n"
+        )
 
         if rc_file.exists():
             content = rc_file.read_text(encoding="utf-8")
             if source_line in content or guarded_line in content:
-                print(f"[green]✔[/] Shell completion is already installed in [bold]{rc_file}[/].")
+                print(
+                    f"[green]✔[/] Shell completion is already installed in [bold]{rc_file}[/]."
+                )
             else:
                 try:
                     with open(rc_file, "a", encoding="utf-8") as f:
                         f.write(block)
-                    print(f"[green]✔[/] Successfully appended completion to [bold]{rc_file}[/].")
-                    print(f"[white]Please restart your shell or run: [cyan]source {rc_file}[/]")
+                    print(
+                        f"[green]✔[/] Successfully appended completion to [bold]{rc_file}[/]."
+                    )
+                    print(
+                        f"[white]Please restart your shell or run: [cyan]source {rc_file}[/]"
+                    )
                 except Exception as e:
                     print(f"[red]✘[/] Error writing to {rc_file}: {e}")
                     print(f"[white]You can manually add this line to your {rc_file}:")
@@ -420,6 +441,7 @@ def _get_version() -> str:
     """Return the installed package version (from importlib.metadata)."""
     try:
         from importlib.metadata import version
+
         return version("unreflectanything")
     except Exception:
         return "unknown"
@@ -432,14 +454,15 @@ def main() -> None:
         description="UnReflectAnything: RGB-Only Highlight Removal by Rendering Synthetic Specular Supervision",
     )
     parser.add_argument(
-        "-v", "--version",
+        "-v",
+        "--version",
         action="store_true",
         help="Show the installed package version and exit.",
     )
     subparsers = parser.add_subparsers(
         dest="subcommand", metavar="SUBCOMMAND", required=False
     )
-  # -------------------------------------------------------------------------
+    # -------------------------------------------------------------------------
     # download
     # -------------------------------------------------------------------------
     p_dl = subparsers.add_parser(
@@ -599,6 +622,54 @@ Examples:
         "(pixel-perfect identity in non-mask regions)",
     )
     p_inf.add_argument(
+        "--mode",
+        choices=("feedforward", "diffusion"),
+        default="feedforward",
+        help="Inference backend: deterministic feedforward (default) or slower latent diffusion.",
+    )
+    p_inf.add_argument(
+        "--diffusion-model",
+        type=str,
+        default=None,
+        help="Hugging Face latent-inpainting model ID (only with --mode diffusion).",
+        metavar="MODEL_ID",
+    )
+    p_inf.add_argument(
+        "--diffusion-steps",
+        type=int,
+        default=30,
+        help="Denoising steps for diffusion mode (default: 30).",
+        metavar="N",
+    )
+    p_inf.add_argument(
+        "--diffusion-guidance-scale",
+        type=float,
+        default=7.5,
+        help="Text guidance scale for diffusion mode (default: 7.5).",
+        metavar="FLOAT",
+    )
+    p_inf.add_argument(
+        "--diffusion-prompt",
+        type=str,
+        default=None,
+        help="Positive prompt for diffusion mode.",
+        metavar="TEXT",
+    )
+    p_inf.add_argument(
+        "--diffusion-negative-prompt",
+        type=str,
+        default=None,
+        help="Negative prompt for diffusion mode.",
+        metavar="TEXT",
+    )
+    p_inf.add_argument(
+        "--diffusion-seed",
+        type=int,
+        default=None,
+        help="Seed for reproducible diffusion output.",
+        metavar="N",
+    )
+    p_inf.add_argument(
         "-v",
         "--verbose",
         action="store_true",
@@ -609,73 +680,71 @@ Examples:
     # -------------------------------------------------------------------------
     # train
     # -------------------------------------------------------------------------
-#     p_train = subparsers.add_parser(
-#         "train",
-#         help="Train the model",
-#         description="Train the UnReflectAnything model using the specified configuration.",
-#         formatter_class=argparse.RawDescriptionHelpFormatter,
-#         epilog="""
-# Examples:
-#   # Train with default config
-#   unreflectanything train
+    #     p_train = subparsers.add_parser(
+    #         "train",
+    #         help="Train the model",
+    #         description="Train the UnReflectAnything model using the specified configuration.",
+    #         formatter_class=argparse.RawDescriptionHelpFormatter,
+    #         epilog="""
+    # Examples:
+    #   # Train with default config
+    #   unreflectanything train
 
-#   # Override config parameters
-#   unreflectanything train --EPOCHS=50 --BATCH_SIZE=8
+    #   # Override config parameters
+    #   unreflectanything train --EPOCHS=50 --BATCH_SIZE=8
 
-#   # Resume from a run
-#   unreflectanything train --resume-run my-run-id
-# """,
-#     )
-#     p_train.add_argument(
-#         "-c",
-#         "--config",
-#         type=str,
-#         default="config/train.yaml",
-#         help="Path to training config YAML (default: config/train.yaml)",
-#         metavar="PATH",
-#     )
-#     p_train.add_argument(
-#         "passthrough",
-#         nargs="*",
-#         help="Additional arguments (--resume-run, --boot, --PARAM=value)",
-#         metavar="ARGS",
-#     )
-#     p_train.set_defaults(func=_run_train)
+    #   # Resume from a run
+    #   unreflectanything train --resume-run my-run-id
+    # """,
+    #     )
+    #     p_train.add_argument(
+    #         "-c",
+    #         "--config",
+    #         type=str,
+    #         default="config/train.yaml",
+    #         help="Path to training config YAML (default: config/train.yaml)",
+    #         metavar="PATH",
+    #     )
+    #     p_train.add_argument(
+    #         "passthrough",
+    #         nargs="*",
+    #         help="Additional arguments (--resume-run, --boot, --PARAM=value)",
+    #         metavar="ARGS",
+    #     )
+    #     p_train.set_defaults(func=_run_train)
 
-#     # -------------------------------------------------------------------------
-#     # test
-#     # -------------------------------------------------------------------------
-#     p_test = subparsers.add_parser(
-#         "test",
-#         help="Test/evaluate a trained model",
-#         description="Run evaluation on a trained model checkpoint.",
-#         formatter_class=argparse.RawDescriptionHelpFormatter,
-#         epilog="""
-# Examples:
-#   # Test with default config
-#   unreflectanything test
+    #     # -------------------------------------------------------------------------
+    #     # test
+    #     # -------------------------------------------------------------------------
+    #     p_test = subparsers.add_parser(
+    #         "test",
+    #         help="Test/evaluate a trained model",
+    #         description="Run evaluation on a trained model checkpoint.",
+    #         formatter_class=argparse.RawDescriptionHelpFormatter,
+    #         epilog="""
+    # Examples:
+    #   # Test with default config
+    #   unreflectanything test
 
-#   # Specify run ID
-#   unreflectanything test --RUN=my-run-id
-# """,
-#     )
-#     p_test.add_argument(
-#         "-c",
-#         "--config",
-#         type=str,
-#         default="config/test.yaml",
-#         help="Path to test config YAML (default: config_test.yaml)",
-#         metavar="PATH",
-#     )
-#     p_test.add_argument(
-#         "passthrough",
-#         nargs="*",
-#         help="Additional arguments (--PARAM=value)",
-#         metavar="ARGS",
-#     )
-#     p_test.set_defaults(func=_run_test)
-
-  
+    #   # Specify run ID
+    #   unreflectanything test --RUN=my-run-id
+    # """,
+    #     )
+    #     p_test.add_argument(
+    #         "-c",
+    #         "--config",
+    #         type=str,
+    #         default="config/test.yaml",
+    #         help="Path to test config YAML (default: config_test.yaml)",
+    #         metavar="PATH",
+    #     )
+    #     p_test.add_argument(
+    #         "passthrough",
+    #         nargs="*",
+    #         help="Additional arguments (--PARAM=value)",
+    #         metavar="ARGS",
+    #     )
+    #     p_test.set_defaults(func=_run_test)
 
     # -------------------------------------------------------------------------
     # cache  (--dir and/or --clear, with optional subdir flags)
@@ -790,65 +859,65 @@ Examples:
     )
     p_verify.set_defaults(func=_run_verify)
 
-#     # -------------------------------------------------------------------------
-#     # evaluate
-#     # -------------------------------------------------------------------------
-#     p_eval = subparsers.add_parser(
-#         "evaluate",
-#         help="Compute evaluation metrics between output and reference images",
-#         description="Calculate image quality metrics comparing model outputs to ground truth.",
-#         formatter_class=argparse.RawDescriptionHelpFormatter,
-#         epilog="""
-# Examples:
-#   # Compute all metrics
-#   unreflectanything evaluate outputs/ ground_truth/ -a
+    #     # -------------------------------------------------------------------------
+    #     # evaluate
+    #     # -------------------------------------------------------------------------
+    #     p_eval = subparsers.add_parser(
+    #         "evaluate",
+    #         help="Compute evaluation metrics between output and reference images",
+    #         description="Calculate image quality metrics comparing model outputs to ground truth.",
+    #         formatter_class=argparse.RawDescriptionHelpFormatter,
+    #         epilog="""
+    # Examples:
+    #   # Compute all metrics
+    #   unreflectanything evaluate outputs/ ground_truth/ -a
 
-#   # Compute specific metrics and save to JSON
-#   unreflectanything evaluate outputs/ ground_truth/ -m psnr,ssim -o results.json
-# """,
-#     )
-#     p_eval.add_argument(
-#         "output",
-#         type=str,
-#         help="Output image or directory to evaluate",
-#         metavar="OUTPUT",
-#     )
-#     p_eval.add_argument(
-#         "reference",
-#         type=str,
-#         help="Reference (ground truth) image or directory",
-#         metavar="REFERENCE",
-#     )
-#     p_eval.add_argument(
-#         "--metrics",
-#         "-m",
-#         type=str,
-#         default=None,
-#         help="Comma-separated list of metrics: psnr,ssim,mse,deltaE2000,gmsd,dists",
-#         metavar="LIST",
-#     )
-#     p_eval.add_argument(
-#         "--all",
-#         "-a",
-#         action="store_true",
-#         help="Compute all available metrics",
-#     )
-#     p_eval.add_argument(
-#         "--mask",
-#         type=str,
-#         default=None,
-#         help="Optional mask for masked evaluation",
-#         metavar="PATH",
-#     )
-#     p_eval.add_argument(
-#         "-o",
-#         "--output-file",
-#         type=str,
-#         default=None,
-#         help="Save results to JSON file",
-#         metavar="PATH",
-#     )
-#     p_eval.set_defaults(func=_run_evaluate)
+    #   # Compute specific metrics and save to JSON
+    #   unreflectanything evaluate outputs/ ground_truth/ -m psnr,ssim -o results.json
+    # """,
+    #     )
+    #     p_eval.add_argument(
+    #         "output",
+    #         type=str,
+    #         help="Output image or directory to evaluate",
+    #         metavar="OUTPUT",
+    #     )
+    #     p_eval.add_argument(
+    #         "reference",
+    #         type=str,
+    #         help="Reference (ground truth) image or directory",
+    #         metavar="REFERENCE",
+    #     )
+    #     p_eval.add_argument(
+    #         "--metrics",
+    #         "-m",
+    #         type=str,
+    #         default=None,
+    #         help="Comma-separated list of metrics: psnr,ssim,mse,deltaE2000,gmsd,dists",
+    #         metavar="LIST",
+    #     )
+    #     p_eval.add_argument(
+    #         "--all",
+    #         "-a",
+    #         action="store_true",
+    #         help="Compute all available metrics",
+    #     )
+    #     p_eval.add_argument(
+    #         "--mask",
+    #         type=str,
+    #         default=None,
+    #         help="Optional mask for masked evaluation",
+    #         metavar="PATH",
+    #     )
+    #     p_eval.add_argument(
+    #         "-o",
+    #         "--output-file",
+    #         type=str,
+    #         default=None,
+    #         help="Save results to JSON file",
+    #         metavar="PATH",
+    #     )
+    #     p_eval.set_defaults(func=_run_evaluate)
 
     # -------------------------------------------------------------------------
     # cite

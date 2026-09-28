@@ -48,11 +48,15 @@ parameters:
         USE_POSITIONAL_ENCODING: True  # Enable 2D sinusoidal positional encodings
         USE_FINAL_NORM: True  # Enable final LayerNorm before output projection
         USE_LOCAL_PRIOR: True  # Blend local mean prior for masked seeds
-        LOCAL_PRIOR_WEIGHT: 0.5  # Weight for local prior blending (1.0 = only mask_token, 0.0 = only local mean)
+        LOCAL_PRIOR_WEIGHT: 0.5  # Weight for local prior blending (1.0 = local mean, 0.0 = only mask_token)
         LOCAL_PRIOR_KERNEL: 5  # Kernel size for local prior blending (> 1)
         SEED_NOISE_STD: 0.02  # Standard deviation of noise added to masked seeds during training  
   INPAINT_MASK_DILATION:
     value: 3  # Dilation kernel size (pixels) for inpaint mask - Must be odd
+  INPAINT_MASK_THRESHOLD:
+    value: 0.2  # Threshold on the (dilated) predicted highlight mask above which a pixel is inpainted
+  INPAINT_FEED_RAW_MASK:
+    value: True  # True = hole polarity (rewrite). False = v1 checkpoint-compatible inverted visibility mask.
   USE_TORCH_COMPILE:  # Enable PyTorch 2.0 torch.compile for faster training (experimental)
     value: False
   DISTRIBUTE:
@@ -267,7 +271,7 @@ parameters:
   RING_DILATE_KERNEL:
     value: 17  # Dilation kernel size (odd number) for creating ring mask around highlights
   WEIGHT_SEAM:
-    value: 0.5  # Weight for gradient matching loss on saturation ring
+    value: 0.0  # Frozen diffuse decoder: seam has no trainable path. Enable when DECODER_LR > 0.
   SEAM_USE_CHARB:
     value: True  # Use Charbonnier loss instead of L1 in seam loss (smooth L1 for boundary consistency)
   SEAM_WEIGHT_GRAD:
@@ -277,7 +281,7 @@ parameters:
 
   ### DIFFUSE HIGHLIGHT PENALTY
   WEIGHT_DIFFUSE_HIGHLIGHT_PENALTY:
-    value: 0.1  # Weight for penalty loss on highlights in diffuse decoder output (0.0 = disabled)
+    value: 0.0  # Frozen diffuse decoder: penalty has no trainable path. Enable when DECODER_LR > 0.
   DIFFUSE_HL_THRESHOLD:
     value: 0.85  # Brightness/luminance threshold for detecting highlights in diffuse (0.0-1.0)
   DIFFUSE_HL_USE_CHARB:
@@ -298,6 +302,10 @@ parameters:
     value: 5  # Number of training steps between image logging to WandB
   NO_WANDB:
     value: False  # Disable WandB logging if True (useful for local debugging)
+  MLCP_ENABLED:
+    value: True  # Local metrics/control server integration
+  MLCP_PROJECT:
+    value: "UnReflectAnything"
   MODEL_WATCHER_FREQ_WANDB:
     value: 50  # Frequency (in steps) for logging model parameter histograms to WandB
   WANDB_ENTITY:

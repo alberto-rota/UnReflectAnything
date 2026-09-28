@@ -5,6 +5,7 @@ fvcore==0.1.5.post20221221
 huggingface-hub==0.36.2
 jupyter==1.1.1
 lovely-tensors==0.1.21
+mlcp @ git+https://github.com/alberto-rota/mlcp.git
 lpips==0.1.4
 matplotlib==3.10.8
 moge @ git+https://github.com/microsoft/MoGe.git

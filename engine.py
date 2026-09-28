@@ -24,6 +24,10 @@ from utilities import engine_helpers
 from utilities import engine_memory
 from utilities import engine_visualization as engine_viz
 from utilities.system_ops import get_slurm_time_left_minutes
+from utilities.highlight_schedule import build_render_kwargs, curriculum_progress
+from utilities.ema import ModelEMA
+from dataset.sampling import build_training_sampler
+from utilities.mlcp_tracking import MLCPTracker
 
 ablation = Ablation(False)
 
@@ -37,6 +41,7 @@ class Engine:
         notes: str = "",
         no_wandb: bool = False,
         resume_run_id: str = None,
+        mlcp_resume_id: str = None,
         resume_info: Optional[dict] = None,
         will_resume: bool = False,
         rank: Optional[int] = None,
@@ -65,6 +70,7 @@ class Engine:
         self.config = config
         self.config["NOTES"] = notes
         self.no_wandb = no_wandb
+        self.mlcp_resume_id = mlcp_resume_id
         # Bind ablation flag from config to both instance and module-level context
         try:
             enabled = bool(self.config.get("ABLATE", False))
@@ -166,6 +172,36 @@ class Engine:
             log_to_file=self._is_main_process(),
             relative_log_dir=self.RUN_DIR,
         )
+        self.mlcp = MLCPTracker(
+            self.config,
+            name=self.runname,
+            project=self.config.get("MLCP_PROJECT", "UnReflectAnything"),
+            notes=notes,
+            resume_id=self.mlcp_resume_id,
+            enabled=bool(self.config.get("MLCP_ENABLED", True))
+            and self._is_main_process(),
+        )
+        if self.mlcp.id and self._is_main_process():
+            self.logger.info(f"MLCP run: {self.mlcp.id}", context="MLCP")
+        diffuse_cfg = (
+            self.config.get("MODEL", {}).get("DECODERS", {}).get("diffuse", {})
+        )
+        try:
+            diffuse_decoder_frozen = (
+                float(diffuse_cfg.get("DECODER_LR", 0.0) or 0.0) == 0.0
+            )
+        except (TypeError, ValueError):
+            diffuse_decoder_frozen = False
+        refiner = getattr(self._unwrap_model(), "pixel_refiner", None)
+        refiner_trainable = refiner is not None and any(
+            p.requires_grad for p in refiner.parameters()
+        )
+        rgb_repair_frozen = diffuse_decoder_frozen and not refiner_trainable
+        if rgb_repair_frozen and self._is_main_process():
+            self.logger.info(
+                "Diffuse decoder and refiner are frozen; disabling Seam, HPenalty, and DiffuseInHole losses.",
+                context="LOSS",
+            )
         self.loss = UnReflectLoss(
             weight_specular_loss=self.config.SPECULAR_LOSS_WEIGHT,
             weight_diffuse_loss=self.config.DIFFUSE_LOSS_WEIGHT,
@@ -185,7 +221,11 @@ class Engine:
             highlight_color=tuple(self.config.get("HIGHLIGHT_COLOR", [1.0, 1.0, 1.0])),
             clamp_reconstruction=bool(self.config.get("CLAMP_RECONSTRUCTION", True)),
             # Context and regularization weights
-            weight_seam=float(self.config.get("WEIGHT_SEAM", 0.5)),
+            weight_seam=(
+                0.0
+                if rgb_repair_frozen
+                else float(self.config.get("WEIGHT_SEAM", 0.5) or 0.0)
+            ),
             ring_dilate_kernel=int(self.config.get("RING_DILATE_KERNEL", 7)),
             seam_use_charb=bool(self.config.get("SEAM_USE_CHARB", True)),
             seam_weight_grad=float(self.config.get("SEAM_WEIGHT_GRAD", 0.2)),
@@ -195,8 +235,12 @@ class Engine:
             ),
             token_feat_alpha=float(self.config.get("TOKEN_FEAT_ALPHA", 0.5)),
             # Diffuse highlight penalty parameters
-            weight_diffuse_highlight_penalty=float(
-                self.config.get("WEIGHT_DIFFUSE_HIGHLIGHT_PENALTY", 0.0)
+            weight_diffuse_highlight_penalty=(
+                0.0
+                if rgb_repair_frozen
+                else float(
+                    self.config.get("WEIGHT_DIFFUSE_HIGHLIGHT_PENALTY", 0.0) or 0.0
+                )
             ),
             diffuse_hl_threshold=float(self.config.get("DIFFUSE_HL_THRESHOLD", 0.7)),
             diffuse_hl_use_charb=bool(self.config.get("DIFFUSE_HL_USE_CHARB", True)),
@@ -209,7 +253,71 @@ class Engine:
             diffuse_hl_use_luminance=bool(
                 self.config.get("DIFFUSE_HL_USE_LUMINANCE", False)
             ),
+            # v2 loss terms
+            weight_diffuse_inhole=(
+                0.0
+                if rgb_repair_frozen
+                else float(self.config.get("WEIGHT_DIFFUSE_INHOLE", 0.0) or 0.0)
+            ),
+            weight_diffuse_grad_inhole=(
+                0.0
+                if rgb_repair_frozen
+                else float(self.config.get("WEIGHT_DIFFUSE_GRAD_INHOLE", 0.0) or 0.0)
+            ),
+            token_layer_weights=(
+                list(self.config.TOKEN_LAYER_WEIGHTS)
+                if isinstance(
+                    self.config.get("TOKEN_LAYER_WEIGHTS", None), (list, tuple)
+                )
+                else None
+            ),
         ).to(self.device)
+
+        # ---- v2 optimisation features -------------------------------------
+        # bf16 autocast around the model forward (loss stays fp32). v1 built a
+        # GradScaler but never used it; training was fp32.
+        _dev_type = (
+            torch.device(self.device).type
+            if not isinstance(self.device, torch.device)
+            else self.device.type
+        )
+        self.use_amp = bool(self.config.get("USE_AMP", False)) and _dev_type == "cuda"
+        _amp_dtype = str(self.config.get("AMP_DTYPE", "bfloat16")).lower()
+        self.amp_dtype = (
+            torch.float16
+            if _amp_dtype in ("fp16", "float16", "half")
+            else torch.bfloat16
+        )
+        if self.use_amp and self._is_main_process():
+            self.logger.info(
+                f"Mixed precision enabled: autocast({self.amp_dtype})", context="AMP"
+            )
+        # EMA of the trainable weights; validation / checkpoints use the EMA.
+        _ema_decay = float(self.config.get("EMA_DECAY", 0.0) or 0.0)
+        self.ema = ModelEMA(self.model, decay=_ema_decay) if _ema_decay > 0.0 else None
+        if self.ema is not None and self._is_main_process():
+            self.logger.info(
+                f"EMA enabled (decay={_ema_decay}) over {len(self.ema)} trainable tensors",
+                context="EMA",
+            )
+        # Domain-balanced sampler (single-GPU / DP path; the DDP path builds it in
+        # utilities.engine_initializers.dataloaders as `training_sampler`).
+        self.balanced_sampler = None
+        if not self._is_ddp:
+            self.balanced_sampler = build_training_sampler(
+                self.dataset["Training"], self.config
+            )
+        _bs = (
+            self.balanced_sampler
+            if self.balanced_sampler is not None
+            else getattr(self, "training_sampler", None)
+        )
+        if _bs is not None and hasattr(_bs, "expected_mix") and self._is_main_process():
+            mix = ", ".join(f"{k}: {v:.0%}" for k, v in _bs.expected_mix().items())
+            self.logger.info(
+                f"Domain-balanced sampling: {len(_bs)} samples/epoch, expected mix [{mix}]",
+                context="DATASETS",
+            )
 
         # Memory management settings for optimal GPU memory usage
         self.memory_cleanup_frequency = config.get(
@@ -254,6 +362,36 @@ class Engine:
             )
         return engine_helpers.composite_specular_diffuse(specular, diffuse)
 
+    def _apply_mlcp_controls(self) -> bool:
+        """Apply supported live controls and return whether training should stop."""
+        if self.mlcp.run is None:
+            return False
+        global_lr = self.mlcp.control("lr", None)
+        if global_lr is not None:
+            try:
+                global_lr = float(global_lr)
+                if global_lr >= 0:
+                    for group in self.optimizer.param_groups:
+                        group["lr"] = global_lr
+            except (TypeError, ValueError):
+                pass
+        for index, group in enumerate(self.optimizer.param_groups):
+            value = self.mlcp.control(f"lr/group_{index}", None)
+            if value is not None:
+                try:
+                    value = float(value)
+                    if value >= 0:
+                        group["lr"] = value
+                except (TypeError, ValueError):
+                    pass
+        if self.mlcp.should_stop():
+            self.logger.info("MLCP requested a graceful stop", context="MLCP")
+            self.mlcp.message(
+                "Graceful stop requested; finishing current epoch", level="warning"
+            )
+            return True
+        return False
+
     def trainloop(self):
         """
         The main training loop that runs through all epochs, trains the model,
@@ -270,7 +408,12 @@ class Engine:
 
         for e in range(start_epoch, self.epochs):
             ### TRAINING + VALIDATION FOR EACH EPOCH
+            self._mlcp_stop_requested = False
             self.train()  # Train the model for one epoch
+            if self._mlcp_stop_requested:
+                if self._is_main_process():
+                    self.save_checkpoint(e)
+                break
             is_overfitting = self.validate()  # Train the model for one epoch
 
             if self._is_main_process():
@@ -319,7 +462,13 @@ class Engine:
         return self.run_epoch(phase="Training")
 
     def validate(self):
-        """Validation phase for one epoch"""
+        """Validation phase for one epoch (runs with EMA weights when enabled)."""
+        if self.ema is None:
+            return self._validate_impl()
+        with self.ema.swapped_in(self.model):
+            return self._validate_impl()
+
+    def _validate_impl(self):
         result = self.run_epoch(phase="Validation")
 
         # Early stopping logic
@@ -364,6 +513,16 @@ class Engine:
         result = self.run_epoch(phase="Test", test_idx=test_idx)
         if self.wandb is not None:
             self.log_tests()
+        if self._is_main_process():
+            summary = {}
+            if result is not None:
+                summary["Test/Loss"] = result
+            if not self.metrics["Test"].empty:
+                for key, value in self.metrics["Test"].mean(numeric_only=True).items():
+                    if isinstance(value, (int, float, np.integer, np.floating)):
+                        summary[f"Test/{key}"] = value
+            self.mlcp.summary(summary)
+            self.mlcp.finish("finished")
         return result
 
     def log_tests(self):
@@ -616,6 +775,8 @@ class Engine:
             if not ERROR_IN_BACKWARD_PASS and not NON_FINITE_GRAD:
                 self.optimizer.step()
                 self.optimizer.zero_grad()
+                if self.ema is not None:
+                    self.ema.update(self.model)
             elif NON_FINITE_GRAD:
                 # Discard this update and clear the poisoned grads so they don't
                 # accumulate into the next step.
@@ -724,6 +885,10 @@ class Engine:
             else:
                 NUM_WORKERS = self.config.NUM_WORKERS
             NUM_WORKERS = int(math.floor(0.9 * len(list(cpu_affinity))))
+            _sampler = None
+            if phase == "Training" and self.balanced_sampler is not None:
+                self.balanced_sampler.set_epoch(self.step["epoch"])
+                _sampler = self.balanced_sampler
             dataloader = torch.utils.data.DataLoader(
                 dataset,
                 batch_size=self.batch_size,
@@ -733,7 +898,8 @@ class Engine:
                 drop_last=True,
                 pin_memory=self.config.PIN_MEMORY,
                 prefetch_factor=self.config.PREFETCH_FACTOR,
-                shuffle=self.config.SHUFFLE,
+                shuffle=self.config.SHUFFLE if _sampler is None else False,
+                sampler=_sampler,
             )
 
         if len(dataloader) == 0:
@@ -780,25 +946,15 @@ class Engine:
                         param_group["lr"] = current_lr
 
                 ### Add synthetic highlights (Blinn-Phong on MoGe normals).
-                # During Validation/Test we FREEZE the highlight distribution so the
-                # eval metric is comparable across runs and epochs. The swept training
-                # params (HIGHLIGHT_FALLOFF / HIGHLIGHT_DENSITY, and any range-valued
-                # SURFACE_ROUGHNESS / INTENSITY) must NOT leak into eval-time difficulty
-                # -- otherwise a run trained on harder highlights is graded on a harder
-                # eval set and looks worse for the wrong reason. We pin the eval params
-                # to fixed values and seed the RNG per batch so identical highlights are
-                # drawn every epoch and in every sweep run, then restore RNG afterwards.
-                freeze_val_hl = (not is_training) and bool(
-                    self.config.get("FREEZE_VAL_HIGHLIGHTS", False)
+                # All render kwargs (frozen-eval pinning, v2 knobs, curriculum)
+                # are resolved by utilities.highlight_schedule.build_render_kwargs.
+                # During Validation/Test with FREEZE_VAL_HIGHLIGHTS the highlight
+                # distribution is pinned to VAL_* values and the RNG is seeded per
+                # batch so the eval metric is comparable across runs and epochs.
+                render_kwargs, freeze_val_hl, _val_seed = build_render_kwargs(
+                    self.config, self.step["epoch"], is_training, batch_idx
                 )
                 if freeze_val_hl:
-                    hl_falloff = self.config.get("VAL_HIGHLIGHT_FALLOFF", 0.0)
-                    hl_density = self.config.get("VAL_HIGHLIGHT_DENSITY", 0.0)
-                    hl_roughness = self.config.get(
-                        "VAL_SURFACE_ROUGHNESS", self.config.SURFACE_ROUGHNESS
-                    )
-                    hl_intensity = self.config.get("VAL_INTENSITY", self.config.INTENSITY)
-                    _val_seed = int(self.config.get("VAL_HIGHLIGHT_SEED", 1234)) + batch_idx
                     _cpu_rng_state = torch.get_rng_state()
                     _cuda_rng_state = (
                         torch.cuda.get_rng_state_all()
@@ -808,55 +964,6 @@ class Engine:
                     torch.manual_seed(_val_seed)
                     if torch.cuda.is_available():
                         torch.cuda.manual_seed_all(_val_seed)
-                else:
-                    hl_falloff = self.config.get("HIGHLIGHT_FALLOFF", 0.0)
-                    hl_density = self.config.get("HIGHLIGHT_DENSITY", 1.0)
-                    hl_roughness = self.config.SURFACE_ROUGHNESS
-                    hl_intensity = self.config.INTENSITY
-
-                # Small, sharp, high-gradient specular blobs (normal perturbation via
-                # add_geometric_roughness_torch). This synthesizes the "concentrated
-                # pure-white blob with no smooth falloff" morphology that smooth
-                # scene-wide Blinn-Phong lobes never produce. Disabled by default
-                # (N_BLOBS=0 -> function not called, legacy behavior). Applied ONLY to
-                # training: the blob RNG is not torch-seedable, so injecting it into a
-                # frozen/seeded eval would break cross-run comparability.
-                _geo = self.config.get("GEOMETRIC_HIGHLIGHTS", {}) or {}
-                if freeze_val_hl or int(_geo.get("N_BLOBS", 0)) <= 0:
-                    geo_kwargs = {}
-                else:
-                    geo_kwargs = dict(
-                        n_blobs=int(_geo.get("N_BLOBS", 0)),
-                        avg_blob_size=float(_geo.get("AVG_BLOB_SIZE", 0.05)),
-                        size_unit=str(_geo.get("SIZE_UNIT", "fraction")),
-                        size_spread=float(_geo.get("SIZE_SPREAD", 0.8)),
-                        elongation_bias=float(_geo.get("ELONGATION_BIAS", 0.6)),
-                        roughness_strength=float(_geo.get("ROUGHNESS_STRENGTH", 1.5)),
-                    )
-
-                # Large contiguous saturated highlights (make_large_highlight_mask):
-                # composite a big irregular plateau into H so the token inpainter is
-                # trained on LARGE holes whose interior has no local context (the
-                # gray-center failure case). Unlike GEOMETRIC_HIGHLIGHTS these draw
-                # from the global torch RNG, so they ARE reproducible under frozen
-                # eval — VAL_LARGE_HIGHLIGHTS lets a frozen sweep grade large-hole
-                # removal instead of being blind to it. PROB=0 (default) disables.
-                if freeze_val_hl:
-                    _lhl = self.config.get("VAL_LARGE_HIGHLIGHTS", {}) or {}
-                else:
-                    _lhl = self.config.get("LARGE_HIGHLIGHTS", {}) or {}
-                if float(_lhl.get("PROB", 0.0)) > 0.0:
-                    lhl_kwargs = dict(
-                        large_highlight_prob=float(_lhl.get("PROB", 0.0)),
-                        large_highlight_count=int(_lhl.get("COUNT", 1)),
-                        large_highlight_size=_lhl.get("SIZE", [0.12, 0.38]),
-                        large_highlight_elongation=float(_lhl.get("ELONGATION", 0.5)),
-                        large_highlight_core_frac=float(_lhl.get("CORE_FRAC", 0.22)),
-                        large_highlight_peak=_lhl.get("PEAK", [0.9, 1.5]),
-                        large_highlight_edge_wobble=float(_lhl.get("EDGE_WOBBLE", 0.25)),
-                    )
-                else:
-                    lhl_kwargs = {}
 
                 random_light_pos = self.add_highlights.sample_light_source(
                     dist_to_camera=self.config.LIGHT_DISTANCE_RANGE,
@@ -868,18 +975,7 @@ class Engine:
                 highlight_result = self.add_highlights(
                     rgb=sample["diffuse"].to(self.device, non_blocking=True),
                     light_pos=random_light_pos,
-                    surface_roughness=hl_roughness,
-                    intensity=hl_intensity,
-                    highlight_falloff=hl_falloff,
-                    highlight_density=hl_density,
-                    **geo_kwargs,
-                    **lhl_kwargs,
-                    return_dataset_highlights=True,
-                    dataset_highlight_dilation=self.config.DATASET_HIGHLIGHT_DILATION,
-                    dataset_highlight_threshold=self.config.DATASET_HIGHLIGHT_THRESHOLD,
-                    dataset_highlight_use_luminance=bool(
-                        self.config.get("DATASET_HIGHLIGHT_USE_LUMINANCE", True)
-                    ),
+                    **render_kwargs,
                 )
                 # Restore RNG so frozen-eval seeding never perturbs the training stream.
                 if freeze_val_hl:
@@ -928,11 +1024,19 @@ class Engine:
                 # DDP sees a forward that does not use all parameters (just_extract_tokens=True
                 # uses only the encoder) and raises "Expected to have finished reduction...".
                 diffuse_img = sample["diffuse"].to(self.device, non_blocking=True)
-                with torch.no_grad():
+                amp_ctx = (
+                    torch.autocast(device_type="cuda", dtype=self.amp_dtype)
+                    if self.use_amp
+                    else nullcontext()
+                )
+                with torch.no_grad(), amp_ctx:
                     raw_model = self._unwrap_model()
                     diffuse_teacher_tokens = raw_model(
                         diffuse_img, just_extract_tokens=True
                     )
+                diffuse_teacher_tokens = engine_helpers.cast_floating_outputs(
+                    diffuse_teacher_tokens
+                )
 
                 ### Constructing ground truth dict
                 rgb_highlighted = highlight_result["rgb_highlighted"]
@@ -964,13 +1068,17 @@ class Engine:
                 ### Forward pass
                 model_input = {
                     "rgb": gt_decomposition["rgb_highlighted"],
-                    # "inpaint_mask_override": pixel_inpaint_mask,
                     "inpaint_mask_threshold": self.config.INPAINT_MASK_THRESHOLD,
                     "inpaint_mask_dilation": self.config.INPAINT_MASK_DILATION,
                     "inpaint_feed_raw_mask": self.config.get(
                         "INPAINT_FEED_RAW_MASK", False
                     ),
                 }
+                if is_training and self.config.get(
+                    "TRAIN_INPAINT_MASK_OVERRIDE", False
+                ):
+                    # Train repair modules on the synthetic hole that has clean RGB supervision.
+                    model_input["inpaint_mask_override"] = pixel_inpaint_mask
                 # if self._distribute == "dp":
                 #     pred_decomposition = self.model(
                 #         model_input["rgb"],
@@ -979,7 +1087,12 @@ class Engine:
                 #         model_input["inpaint_mask_dilation"],
                 #     )
                 # else:
-                pred_decomposition = self.model(model_input)
+                with amp_ctx:
+                    pred_decomposition = self.model(model_input)
+                # Losses and metrics are always computed in fp32.
+                pred_decomposition = engine_helpers.cast_floating_outputs(
+                    pred_decomposition
+                )
 
                 ### COMPUTE LOSS FUNCTION
                 losses = self.loss(
@@ -1056,6 +1169,9 @@ class Engine:
                 metrics = {
                     "Loss": loss_value.item(),
                     "HyperParameters/LR": self.optimizer.param_groups[0]["lr"],
+                    "HyperParameters/HighlightCurriculum": curriculum_progress(
+                        self.config, self.step["epoch"]
+                    ),
                     f"Step/{'val' if phase == 'Validation' else ''}batch": self.step[
                         f"{phase}_batch"
                     ],
@@ -1109,6 +1225,15 @@ class Engine:
                     [self.metrics[phase], pd.DataFrame(metrics, index=[0])],
                     ignore_index=True,
                 )
+                if self._is_main_process():
+                    self.mlcp.log(
+                        {
+                            f"{phase}/{key}": value
+                            for key, value in metrics.items()
+                            if isinstance(value, (int, float, np.integer, np.floating))
+                        },
+                        step=step,
+                    )
 
                 # Image logging to wandb - with aggressive cleanup after
                 if log_images_this_batch and self.wandb:
@@ -1208,12 +1333,40 @@ class Engine:
                     torch.cuda.empty_cache()
                     gc.collect()
 
+                if is_training:
+                    stop_requested = self._apply_mlcp_controls()
+                    if self._is_ddp:
+                        stop_tensor = torch.tensor(
+                            int(stop_requested), device=self.device, dtype=torch.int64
+                        )
+                        dist.broadcast(stop_tensor, src=0)
+                        lr_tensor = torch.tensor(
+                            [group["lr"] for group in self.optimizer.param_groups],
+                            device=self.device,
+                            dtype=torch.float64,
+                        )
+                        dist.broadcast(lr_tensor, src=0)
+                        for group, value in zip(
+                            self.optimizer.param_groups, lr_tensor.tolist()
+                        ):
+                            group["lr"] = value
+                        stop_requested = bool(stop_tensor.item())
+                    self._mlcp_stop_requested = stop_requested
+                if getattr(self, "_mlcp_stop_requested", False):
+                    break
+
                 # Emergency save checkpoint if time left in job is less than 2 minutes
-                if self._is_main_process() :
+                if self._is_main_process():
                     time_left = get_slurm_time_left_minutes()
                     if (time_left is not None) and (time_left < 2):
-                        save_filename = f"emergency_chkpt_E{self.step['epoch'] + 1}B{batch_idx}.pt"
-                        emergency_cehckpoint_exists = glob.glob(os.path.join(self.earlystopping.checkpointpath, "emergency_chkpt*"))
+                        save_filename = (
+                            f"emergency_chkpt_E{self.step['epoch'] + 1}B{batch_idx}.pt"
+                        )
+                        emergency_cehckpoint_exists = glob.glob(
+                            os.path.join(
+                                self.earlystopping.checkpointpath, "emergency_chkpt*"
+                            )
+                        )
                         if not emergency_cehckpoint_exists:
                             self.logger.info(
                                 f"Less than 2 minutes left in job execution time. Emergency saving checkpoint at {save_filename}",
@@ -1243,6 +1396,10 @@ class Engine:
             self.logger.info(
                 f"Epoch {self.step['epoch'] + 1} - Average Loss: {avg_loss:.6f}",
                 context=phase.upper(),
+            )
+            self.mlcp.log({f"{phase}/epoch/Loss": avg_loss}, step=self.step["epoch"])
+            self.mlcp.message(
+                f"{phase} epoch {self.step['epoch'] + 1}: average loss={avg_loss:.6f}"
             )
 
         # Log epoch metrics to wandb (rank 0 only when DDP)
@@ -1305,6 +1462,7 @@ class Engine:
             "config": self.config,
             "runname": getattr(self, "runname", None),
             "wandb_run_id": getattr(self.wandb, "id", None) if self.wandb else None,
+            "mlcp_run_id": self.mlcp.id,
         }
 
         # Add scheduler states if available (save what Engine actually uses)
@@ -1320,6 +1478,10 @@ class Engine:
                 )
             except Exception as e:
                 self.logger.warning(f"Could not save LRschedulerPlateau state: {e}")
+
+        # v2: EMA shadow weights (validation/test/best checkpoints use them)
+        if getattr(self, "ema", None) is not None:
+            checkpoint["ema_state_dict"] = self.ema.state_dict()
 
         # Add early stopping state if available
         if hasattr(self, "earlystopping") and self.earlystopping is not None:

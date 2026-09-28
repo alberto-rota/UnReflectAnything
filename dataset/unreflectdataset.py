@@ -95,8 +95,17 @@ class UnReflectAnything_Dataset(Dataset):
         highlight_rect_size: Optional[Tuple[int, int]] = None,
         highlight_return_rect: bool = False,
         highlight_return_rect_as_rgb: bool = False,
+        # v2: drop frames whose real-highlight coverage (fraction of pixels above
+        # highlight_brightness_threshold) exceeds this value. 1.0 disables.
+        max_highlight_coverage: float = 1.0,
+        coverage_cache: bool = True,
+        # v2: name used by the domain-balanced sampler / logs
+        dataset_name: Optional[str] = None,
     ):
         self.root_dir = os.path.expandvars(root_dir)
+        self.dataset_name = dataset_name
+        self.max_highlight_coverage = float(max_highlight_coverage)
+        self.coverage_cache = bool(coverage_cache)
         self.rho_s = rho_s
         self.eps = eps
         self.rgb_ext = rgb_ext
@@ -154,6 +163,16 @@ class UnReflectAnything_Dataset(Dataset):
         self.sample_every_n = sample_every_n
 
         self.scene_pairs = self._find_scene_pairs()
+
+        # v2: highlight-coverage filter (real highlights are masked out of the
+        # supervision, so a frame that is mostly highlight costs a full forward
+        # pass for almost no gradient).
+        if 0.0 < self.max_highlight_coverage < 1.0 and len(self.scene_pairs) > 0:
+            self.scene_pairs = self._filter_by_highlight_coverage(
+                self.scene_pairs,
+                threshold=highlight_brightness_threshold,
+                max_coverage=self.max_highlight_coverage,
+            )
 
         # Limit to 32 samples if few_images is True
         if self.few_images and len(self.scene_pairs) > 8:
@@ -430,10 +449,27 @@ class UnReflectAnything_Dataset(Dataset):
         """
         """Find valid entries based on polarization format and optional diffuse folder"""
         scene_pairs = []
-        for scene_name in os.listdir(self.root_dir):
+        if not os.path.isdir(self.root_dir):
+            logger.warning(f"Dataset root does not exist: {self.root_dir}")
+            return scene_pairs
+        scene_names = sorted(os.listdir(self.root_dir))
+        # v2 (IMAGEFOLDER): when the RGB folder is the scene folder itself
+        # (rgb_dir_name "." / "") and the root holds images directly, treat the
+        # root as one scene named after its directory.
+        flat_root = self.rgb_dir_name in (".", "") and any(
+            f.endswith(self.rgb_ext) for f in scene_names
+        )
+        if flat_root:
+            scene_names = [os.curdir] + scene_names
+        for scene_name in scene_names:
             # Use new filtering logic
 
-            if not self._should_include_scene(scene_name):
+            display_name = (
+                os.path.basename(os.path.normpath(self.root_dir))
+                if scene_name == os.curdir
+                else scene_name
+            )
+            if not self._should_include_scene(display_name):
                 continue
 
             scene_path = os.path.join(self.root_dir, scene_name)
@@ -600,6 +636,74 @@ class UnReflectAnything_Dataset(Dataset):
                         )
 
         return scene_pairs
+
+    # ------------------------------------------------------------------ v2
+    def _frame_highlight_coverage(self, raw_path: str, threshold: float) -> float:
+        """Fraction of pixels whose luminance exceeds `threshold` (computed on a
+        256-px thumbnail; accurate to well under 1% for this purpose)."""
+        try:
+            img = Image.open(raw_path).convert("RGB")
+            img.thumbnail((256, 256))
+            arr = np.asarray(img, dtype=np.float32) / 255.0
+        except Exception as e:  # unreadable frame -> treat as fully covered
+            logger.warning(f"Coverage check failed for {raw_path}: {e}")
+            return 1.0
+        lum = 0.299 * arr[..., 0] + 0.587 * arr[..., 1] + 0.114 * arr[..., 2]
+        return float((lum > threshold).mean())
+
+    def _filter_by_highlight_coverage(self, scene_pairs, threshold: float, max_coverage: float):
+        """Drop frames with real-highlight coverage above `max_coverage`.
+
+        Results are cached in `<root_dir>/.ura_coverage_cache.json` keyed by the
+        frame's path relative to root and its mtime, so the scan runs once."""
+        import json
+
+        cache_path = os.path.join(self.root_dir, ".ura_coverage_cache.json")
+        cache: Dict[str, Dict[str, float]] = {}
+        if self.coverage_cache and os.path.exists(cache_path):
+            try:
+                with open(cache_path, "r") as f:
+                    cache = json.load(f)
+            except Exception:
+                cache = {}
+        thr_key = f"{threshold:.4f}"
+        dirty = False
+        kept = []
+        dropped = 0
+        for pair in scene_pairs:
+            raw_path = pair[0]
+            rel = os.path.relpath(raw_path, self.root_dir)
+            try:
+                mtime = os.path.getmtime(raw_path)
+            except OSError:
+                mtime = -1.0
+            entry = cache.get(rel)
+            if (
+                entry is None
+                or entry.get("thr") != thr_key
+                or abs(float(entry.get("mtime", -2.0)) - mtime) > 1e-6
+            ):
+                cov = self._frame_highlight_coverage(raw_path, threshold)
+                cache[rel] = {"cov": cov, "mtime": mtime, "thr": thr_key}
+                dirty = True
+            else:
+                cov = float(entry["cov"])
+            if cov <= max_coverage:
+                kept.append(pair)
+            else:
+                dropped += 1
+        if dirty and self.coverage_cache:
+            try:
+                with open(cache_path, "w") as f:
+                    json.dump(cache, f)
+            except Exception as e:  # read-only dataset roots are common on HPC
+                logger.warning(f"Could not write coverage cache {cache_path}: {e}")
+        if dropped:
+            logger.info(
+                f"Highlight-coverage filter (>{max_coverage:.2f} @ lum>{threshold}): "
+                f"dropped {dropped}/{len(scene_pairs)} frames in {self.root_dir}"
+            )
+        return kept
 
     def __len__(self) -> int:
         return len(self.scene_pairs)

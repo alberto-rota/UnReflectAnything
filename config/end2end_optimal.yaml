@@ -122,10 +122,11 @@ parameters:
         VAL_SCENES: ["realsense"]
         RESIZE_MODE: "resize+crop"
         SAMPLE_EVERY_N: 4
-      OPENIMAGESV7:
-        TRAIN_SCENES: ["thescene"]
+      HYPERSIM:
+        TRAIN_SCENES: ["train"]
+        VAL_SCENES: ["val"]
         RESIZE_MODE: "resize+crop"
-        SAMPLE_EVERY_N: 5
+        SAMPLE_EVERY_N: 1
       ENDOSYNTH:
         TRAIN_SCENES: ["scene"]
         RESIZE_MODE: "resize+crop"

@@ -50,6 +50,23 @@ def prepare_metrics_for_wandb(metrics: dict, phase: str) -> dict:
     return formatted
 
 
+def cast_floating_outputs(obj):
+    """
+    Recursively cast floating-point tensors (in dicts / lists / tuples) to
+    float32. Used after a bf16 autocast forward so every loss and metric is
+    computed in full precision.
+    """
+    if torch.is_tensor(obj):
+        return obj.float() if obj.is_floating_point() else obj
+    if isinstance(obj, dict):
+        return {k: cast_floating_outputs(v) for k, v in obj.items()}
+    if isinstance(obj, list):
+        return [cast_floating_outputs(v) for v in obj]
+    if isinstance(obj, tuple):
+        return tuple(cast_floating_outputs(v) for v in obj)
+    return obj
+
+
 def compute_eval_metrics(
     pred_decomposition: dict,
     gt_decomposition: dict,

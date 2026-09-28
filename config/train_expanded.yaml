@@ -1,0 +1,72 @@
+# Non-surgical expansion. Activate only after expansion manifests are complete.
+BASE_CONFIG: train_rewrite.yaml
+REPLACE_PARAMETERS: [DATASETS, DATASET_SAMPLING]
+parameters:
+  SEED:
+    value: 20260925
+  DATASETS:
+    value:
+      COCO:
+        TRAIN_SCENES: [train2017]
+        VAL_SCENES: [val2017]
+        TARGET_SIZE: [896, 896]
+        SAMPLE_EVERY_N: 1
+        LOAD_RGB_ONLY: True
+      ADE20K:
+        TRAIN_SCENES: [training]
+        VAL_SCENES: [validation]
+        TARGET_SIZE: [896, 896]
+        LOAD_RGB_ONLY: True
+      HYPERSIM:
+        ROOT_DIR: "$DATASET_DIR/HYPERSIM"
+        RGB_DIR_NAME: "rgb"
+        TRAIN_SCENES: [train]
+        VAL_SCENES: [val]
+        TARGET_SIZE: [896, 896]
+        LOAD_RGB_ONLY: True
+      PLACES365:
+        ROOT_DIR: "$DATASET_DIR/PLACES365_HR"
+        TRAIN_SCENES: [train]
+        VAL_SCENES: [val]
+        TARGET_SIZE: [896, 896]
+        LOAD_RGB_ONLY: True
+      DIV2K:
+        TRAIN_SCENES: [DIV2K_train_HR]
+        VAL_SCENES: [DIV2K_valid_HR]
+        TARGET_SIZE: [896, 896]
+        LOAD_RGB_ONLY: True
+      FLICKR2K:
+        ROOT_DIR: "$DATASET_DIR/FLICKR2K_EXPANDED"
+        TRAIN_SCENES: [train]
+        VAL_SCENES: [val]
+        TARGET_SIZE: [896, 896]
+        LOAD_RGB_ONLY: True
+      IMAGEFOLDER:
+        ROOT_DIR: "$DATASET_DIR/DTD"
+        TRAIN_SCENES: [train]
+        VAL_SCENES: [val]
+        TARGET_SIZE: [896, 896]
+        LOAD_RGB_ONLY: True
+  DATASET_SAMPLING:
+    value:
+      MODE: balanced
+      SAMPLES_PER_EPOCH: 60000
+      REPLACEMENT: True
+      WEIGHTS:
+        HYPERSIM: 40
+        COCO: 20
+        ADE20K: 10
+        PLACES365: 15
+        DIV2K: 5
+        FLICKR2K: 7
+        IMAGEFOLDER: 3
+  SAVE_INTERVAL:
+    value: 1
+  IMAGE_LOG_INTERVAL:
+    value: 200
+  DATASET_HIGHLIGHT_ENABLED:
+    value: True
+  MLCP_ENABLED:
+    value: True
+  NOTES:
+    value: "non-surgical expansion: scene-disjoint Hypersim, HR Places, Flickr2K, DTD; fixed visual artifact review"

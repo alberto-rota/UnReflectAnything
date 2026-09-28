@@ -1,3 +1,4 @@
+from pathlib import Path
 from typing import Dict, Any, Optional, List
 import torch
 import yaml
@@ -22,6 +23,45 @@ DISTRIBUTE_DDP = "ddp"
 ALL_DATASETS_KEY = "ALL_DATASETS"
 
 
+def _deep_merge_config(
+    base: Dict[str, Any], overrides: Dict[str, Any]
+) -> Dict[str, Any]:
+    """Merge nested config mappings without mutating either input."""
+    merged = dict(base)
+    for key, value in overrides.items():
+        if isinstance(merged.get(key), dict) and isinstance(value, dict):
+            merged[key] = _deep_merge_config(merged[key], value)
+        else:
+            merged[key] = value
+    return merged
+
+
+def _load_config_yaml(config_path: Path) -> Dict[str, Any]:
+    """Load a config and optional local base config before flattening parameters."""
+    with config_path.open("r") as f:
+        config_yaml = yaml.safe_load(f)
+    if not isinstance(config_yaml, dict) or not isinstance(
+        config_yaml.get("parameters"), dict
+    ):
+        raise ValueError(f"Config must contain a 'parameters' mapping: {config_path}")
+
+    base_name = config_yaml.get("BASE_CONFIG")
+    if not base_name:
+        return config_yaml
+    base_path = (config_path.parent / str(base_name)).resolve()
+    if base_path == config_path.resolve():
+        raise ValueError(f"Config cannot inherit from itself: {config_path}")
+    base_yaml = _load_config_yaml(base_path)
+    replace = set(config_yaml.get("REPLACE_PARAMETERS", []))
+    parameters = dict(base_yaml["parameters"])
+    for key, value in config_yaml["parameters"].items():
+        if key in replace:
+            parameters[key] = value
+        else:
+            parameters[key] = _deep_merge_config(parameters.get(key, {}), value)
+    return {"parameters": parameters}
+
+
 def resolve_distribute(config: DotMap) -> None:
     """
     Resolve and normalize config.DISTRIBUTE from config.
@@ -43,8 +83,9 @@ def resolve_distribute(config: DotMap) -> None:
             logger.warning(f"Setting DISTRIBUTE to safe {DISTRIBUTE_SINGLEGPU}")
             config["DISTRIBUTE"] = DISTRIBUTE_SINGLEGPU
         config["DISTRIBUTE"] = normalized
-        
+
     return config
+
 
 def create_model_from_config(
     config: DotMap,
@@ -79,7 +120,11 @@ def create_model_from_config(
     if distribute == DISTRIBUTE_DDP:
         # main.py sets device to cuda:local_rank; do not override
         pass
-    elif distribute == DISTRIBUTE_DP and device.type == "cuda" and torch.cuda.device_count() > 1:
+    elif (
+        distribute == DISTRIBUTE_DP
+        and device.type == "cuda"
+        and torch.cuda.device_count() > 1
+    ):
         device = torch.device("cuda:0")
         if verbose:
             logger.info(
@@ -131,7 +176,6 @@ def create_model_from_config(
         # Learning rate for RGB encoder - if 0, encoder will be frozen; otherwise sets its learning rate
         "encoder_lr": rgb_encoder_config.get("RGB_ENCODER_LR", None),
     }
-
 
     # Decoder configuration - support both flexible and legacy formats
     decoders_config = model_config.get("DECODERS", None)
@@ -237,6 +281,9 @@ def create_model_from_config(
             ),
             "use_final_norm": token_inpainter_config.get("USE_FINAL_NORM", True),
             "use_local_prior": token_inpainter_config.get("USE_LOCAL_PRIOR", True),
+            "predict_prior_residual": bool(
+                token_inpainter_config.get("PREDICT_PRIOR_RESIDUAL", False)
+            ),
             "local_prior_weight": token_inpainter_config.get("LOCAL_PRIOR_WEIGHT", 0.5),
             "local_prior_kernel": token_inpainter_config.get("LOCAL_PRIOR_KERNEL", 5),
             "seed_noise_std": token_inpainter_config.get("SEED_NOISE_STD", 0.01),
@@ -246,11 +293,27 @@ def create_model_from_config(
             "prior_fill_iters": token_inpainter_config.get(
                 "PRIOR_FILL_ITERS", config.get("PRIOR_FILL_ITERS", 1)
             ),
+            # v2: learned per-DINO-layer embedding (off = v1 architecture).
+            "use_layer_embedding": bool(
+                token_inpainter_config.get("USE_LAYER_EMBEDDING", False)
+            ),
+            "num_layers": len(
+                model_config.get("RGB_ENCODER", {}).get(
+                    "RETURN_SELECTED_LAYERS", [3, 6, 9, 12]
+                )
+            ),
         }
         model_kwargs["token_inpainter_cfg"] = token_inpainter_cfg
         model_kwargs["detach_inpainted_tokens_for_decoder"] = model_config.get(
             "DETACH_INPAINTED_TOKENS_FOR_DECODER", True
         )
+        pixel_refiner_config = model_config.get("PIXEL_REFINER", {})
+        model_kwargs["pixel_refiner_cfg"] = {
+            "enabled": bool(pixel_refiner_config.get("ENABLED", False)),
+            "channels": pixel_refiner_config.get("CHANNELS", 48),
+            "depth": pixel_refiner_config.get("DEPTH", 4),
+            "residual_scale": pixel_refiner_config.get("RESIDUAL_SCALE", 0.25),
+        }
         # Sky suppression (top-level SKY_SUPPRESSION; optional SKY_PARAMS dict of
         # detect_sky_mask kwargs). Default off → unchanged behaviour.
         model_kwargs["suppress_sky"] = config.get("SKY_SUPPRESSION", False)
@@ -304,9 +367,11 @@ def wrap_model_for_parallelization(model: torch.nn.Module, config: DotMap):
         if torch.cuda.device_count() > 1:
             model = torch.nn.DataParallel(model)
         return model
-    if config.get("DISTRIBUTE") == DISTRIBUTE_SINGLEGPU or not torch.cuda.is_available(): # CPU Only or single gpu
+    if (
+        config.get("DISTRIBUTE") == DISTRIBUTE_SINGLEGPU
+        or not torch.cuda.is_available()
+    ):  # CPU Only or single gpu
         return model
-    
 
 
 def _resolve_dataset_class(config: DotMap, dataset_name: str, dataset_config: dict):
@@ -326,6 +391,7 @@ def _resolve_dataset_class(config: DotMap, dataset_name: str, dataset_config: di
         return getattr(mod, class_name)
     # Name only: resolve in dataset.wrappers
     from dataset import wrappers
+
     return getattr(wrappers, class_spec, UnReflectAnything_Dataset)
 
 
@@ -356,6 +422,7 @@ def create_datasets_from_config(
         and 'workers' (int).
     """
     from dataset.wrappers import DATASET_DEFAULTS
+    from dataset.augment import TrainAugment
 
     # Keys that map from config/YAML (uppercase) to base class kwargs (snake_case)
     _IDENTITY_KEY_MAP = {
@@ -366,6 +433,7 @@ def create_datasets_from_config(
         "RGB_DIR_NAME": "rgb_dir_name",
         "POL_DIR_NAME": "pol_dir_name",
         "DIFFUSE_DIR_NAME": "diffuse_dir_name",
+        "HIGHLIGHT_DIR_NAME": "highlight_dir_name",
     }
     _GENERIC_IDENTITY = {
         "root_dir": "$DATASET_DIR/PLACEHOLDER/",
@@ -375,6 +443,7 @@ def create_datasets_from_config(
         "rgb_dir_name": "rgb",
         "pol_dir_name": "pol",
         "diffuse_dir_name": "diffuse",
+        "highlight_dir_name": "highlight",
     }
 
     try:
@@ -383,17 +452,28 @@ def create_datasets_from_config(
         all_overrides = {}
         if isinstance(datasets_config, dict) and datasets_config is not None:
             overrides = datasets_config.get("ALL_DATASETS")
-            if isinstance(overrides, dict) or (hasattr(overrides, "toDict") and callable(getattr(overrides, "toDict", None))):
+            if isinstance(overrides, dict) or (
+                hasattr(overrides, "toDict")
+                and callable(getattr(overrides, "toDict", None))
+            ):
                 # Accept DotMap as well as dict for ALL_DATASETS
-                all_overrides = dict(overrides) if isinstance(overrides, dict) else dict(overrides.toDict())
-                logger.info(f"Overriding datasets settings with : {all_overrides}", context="DATASETS")
+                all_overrides = (
+                    dict(overrides)
+                    if isinstance(overrides, dict)
+                    else dict(overrides.toDict())
+                )
+                logger.info(
+                    f"Overriding datasets settings with : {all_overrides}",
+                    context="DATASETS",
+                )
         if dataset_names is None:
             dataset_names = []
             if isinstance(datasets_config, dict) and datasets_config is not None:
                 dataset_names = [
                     name
                     for name in datasets_config.keys()
-                    if name != ALL_DATASETS_KEY and isinstance(datasets_config[name], dict)
+                    if name != ALL_DATASETS_KEY
+                    and isinstance(datasets_config[name], dict)
                 ]
 
         if not dataset_names:
@@ -422,6 +502,7 @@ def create_datasets_from_config(
 
             # Fix: Actually apply per-dataset values as override to the ALL_DATASETS defaults (per-dataset takes precedence)
             dataset_config.update(all_overrides)  # then update with per-dataset
+
             def get_config_value(param_name, default_value):
                 dataset_value = dataset_config.get(param_name)
                 if dataset_value is not None:
@@ -470,7 +551,30 @@ def create_datasets_from_config(
                 "highlight_return_rect_as_rgb": dataset_config.get(
                     "HIGHLIGHT_RETURN_RECT_AS_RGB", False
                 ),
+                # v2: drop frames whose REAL highlight coverage exceeds this
+                # fraction (they contribute almost no supervision). Per-dataset
+                # key overrides the global one; 1.0 disables.
+                "max_highlight_coverage": float(
+                    dataset_config.get(
+                        "MAX_HIGHLIGHT_COVERAGE",
+                        global_config.get("MAX_HIGHLIGHT_COVERAGE", 1.0) or 1.0,
+                    )
+                ),
+                "dataset_name": dataset_name,
             }
+
+            # v2: train-only augmentation. Global AUGMENT block, per-dataset
+            # AUGMENT override (a dict, or False to disable for this dataset).
+            aug_cfg = dataset_config.get("AUGMENT", None)
+            if aug_cfg is None:
+                aug_cfg = global_config.get("AUGMENT", None)
+            train_augment = (
+                None if aug_cfg is False else TrainAugment.from_config(aug_cfg)
+            )
+            if train_augment is not None:
+                logger.info(
+                    f"  Augmentation for [orange1]{dataset_name}[/] (train only): {train_augment}"
+                )
 
             rect_size_val = dataset_config.get("HIGHLIGHT_RECT_SIZE", None)
             if rect_size_val is not None:
@@ -509,7 +613,11 @@ def create_datasets_from_config(
             )
 
             if train_scenes is not None and len(train_scenes) > 0:
-                dataset_params = {**dataset_params, "highlight_enable": True}
+                dataset_params = {
+                    **dataset_params,
+                    "highlight_enable": True,
+                    "transform": train_augment,
+                }
                 train_dataset = dataset_class(include=train_scenes, **dataset_params)
                 if len(train_dataset) > 0:
                     train_datasets.append(train_dataset)
@@ -517,12 +625,17 @@ def create_datasets_from_config(
                         f"  ✓ Created training dataset for [orange1]{dataset_name}[/]: {len(train_dataset)} samples from specific scenes"
                     )
                 else:
-                    logger.warning(f"  ✗ Training dataset for [orange1]{dataset_name}[/] is empty")
+                    logger.warning(
+                        f"  ✗ Training dataset for [orange1]{dataset_name}[/] is empty"
+                    )
             else:
                 exclude_scenes = (
                     val_scenes if val_scenes and len(val_scenes) > 0 else []
                 )
-                train_dataset = dataset_class(exclude=exclude_scenes, **dataset_params)
+                train_dataset = dataset_class(
+                    exclude=exclude_scenes,
+                    **{**dataset_params, "transform": train_augment},
+                )
                 if len(train_dataset) > 0:
                     train_datasets.append(train_dataset)
                     excluded_text = (
@@ -534,10 +647,16 @@ def create_datasets_from_config(
                         f"  ✓ Created training dataset for [orange1]{dataset_name}[/]: {len(train_dataset)} samples{excluded_text}"
                     )
                 else:
-                    logger.warning(f"  ✗ Training dataset for [orange1]{dataset_name}[/] is empty")
+                    logger.warning(
+                        f"  ✗ Training dataset for [orange1]{dataset_name}[/] is empty"
+                    )
 
             if val_scenes and len(val_scenes) > 0:
-                dataset_params = {**dataset_params, "highlight_enable": False}
+                dataset_params = {
+                    **dataset_params,
+                    "highlight_enable": False,
+                    "transform": None,  # never augment validation/test
+                }
                 val_dataset = dataset_class(include=val_scenes, **dataset_params)
                 if len(val_dataset) > 0:
                     val_datasets.append(val_dataset)
@@ -549,7 +668,9 @@ def create_datasets_from_config(
                         f"  ✗ Validation dataset for [orange1]{dataset_name}[/] is empty"
                     )
             else:
-                logger.warning(f"  ! No validation scenes specified for [orange1]{dataset_name}[/]")
+                logger.warning(
+                    f"  ! No validation scenes specified for [orange1]{dataset_name}[/]"
+                )
 
         training = ConcatDataset(train_datasets) if train_datasets else None
         validation = ConcatDataset(val_datasets) if val_datasets else None
@@ -657,8 +778,7 @@ def load_and_process_config(
     """
     if config is None:
         # Load the configuration file
-        with open(config_path, "r") as f:
-            config_yaml = yaml.safe_load(f)
+        config_yaml = _load_config_yaml(Path(config_path).expanduser().resolve())
         config_parameters = config_yaml["parameters"]
         config_dict = {
             k: v.get("value") for k, v in config_parameters.items() if v is not None
@@ -680,7 +800,9 @@ def load_and_process_config(
                 else:
                     key = key_value[0]
                     # Space-separated value: next arg is the value if it doesn't look like a flag
-                    if i + 1 < len(unknown_args) and not unknown_args[i + 1].startswith("--"):
+                    if i + 1 < len(unknown_args) and not unknown_args[i + 1].startswith(
+                        "--"
+                    ):
                         additional_args[key.upper()] = unknown_args[i + 1]
                         i += 1  # consume next
                     else:
@@ -708,7 +830,9 @@ def load_and_process_config(
                         new_value = orig_type(value)
                     config_dict[key] = new_value
                 except Exception as e:
-                    logger.warning(f"Could not convert value for {key}: {value}, error: {e}")
+                    logger.warning(
+                        f"Could not convert value for {key}: {value}, error: {e}"
+                    )
             else:
                 logger.warning(f"Warning: Unknown parameter {key}")
 

@@ -8,21 +8,26 @@ import torch.nn as nn
 import torch.nn.functional as F
 from transformers import AutoImageProcessor, AutoModel
 
+
 # Optional logging: only imports logger when a log is emitted (avoids pulling in
 # dev pipeline when using endpoints/model_.py for inference-only).
 def _log_info(msg: str, context: str = "MODEL") -> None:
     try:
         from logger import get_logger
+
         get_logger(__name__).set_context(context).info(msg)
     except ImportError:
         pass
 
+
 def _log_warning(msg: str, context: str = "MODEL") -> None:
     try:
         from logger import get_logger
+
         get_logger(__name__).set_context(context).warning(msg)
     except ImportError:
         pass
+
 
 def _build(component, cls):
     """Build component from instance or config dict (no dependency on utilities.model)."""
@@ -30,7 +35,10 @@ def _build(component, cls):
         return component
     if isinstance(component, dict):
         return cls(component)
-    raise TypeError(f"Expected {cls.__name__} instance or dict config, got {type(component)}.")
+    raise TypeError(
+        f"Expected {cls.__name__} instance or dict config, got {type(component)}."
+    )
+
 
 def pixel_mask_to_patch_mask(
     mask_hw: torch.Tensor,
@@ -57,7 +65,10 @@ def pixel_mask_to_patch_mask(
             pm = torch.logical_not(pm)
     return pm
 
-def feather_token_mask(pm_soft: torch.Tensor, radius_tokens: int = 1, smoothstep: bool = True) -> torch.Tensor:
+
+def feather_token_mask(
+    pm_soft: torch.Tensor, radius_tokens: int = 1, smoothstep: bool = True
+) -> torch.Tensor:
     """Feather token mask (B,N) over the token grid. Uses only torch."""
     B, N = pm_soft.shape
     H = int(round(N**0.5))
@@ -109,12 +120,18 @@ def detect_sky_mask(
     blueness = b - torch.maximum(r, g)
 
     # Sobel gradient magnitude of luma as a flatness cue.
-    kx = torch.tensor(
-        [[1, 0, -1], [2, 0, -2], [1, 0, -1]], device=rgb.device, dtype=rgb.dtype
-    ).view(1, 1, 3, 3) / 8.0
-    ky = torch.tensor(
-        [[1, 2, 1], [0, 0, 0], [-1, -2, -1]], device=rgb.device, dtype=rgb.dtype
-    ).view(1, 1, 3, 3) / 8.0
+    kx = (
+        torch.tensor(
+            [[1, 0, -1], [2, 0, -2], [1, 0, -1]], device=rgb.device, dtype=rgb.dtype
+        ).view(1, 1, 3, 3)
+        / 8.0
+    )
+    ky = (
+        torch.tensor(
+            [[1, 2, 1], [0, 0, 0], [-1, -2, -1]], device=rgb.device, dtype=rgb.dtype
+        ).view(1, 1, 3, 3)
+        / 8.0
+    )
     lp = F.pad(luma, (1, 1, 1, 1), mode="reflect")
     gx = F.conv2d(lp, kx)
     gy = F.conv2d(lp, ky)
@@ -191,6 +208,18 @@ class DINOv3(nn.Module):
             "height": self.config["image_size"],
             "width": self.config["image_size"],
         }
+        mean = getattr(self.processor, "image_mean", None) or [0.485, 0.456, 0.406]
+        std = getattr(self.processor, "image_std", None) or [0.229, 0.224, 0.225]
+        self.register_buffer(
+            "_norm_mean",
+            torch.tensor(mean, dtype=torch.float32).view(1, 3, 1, 1),
+            persistent=False,
+        )
+        self.register_buffer(
+            "_norm_std",
+            torch.tensor(std, dtype=torch.float32).view(1, 3, 1, 1),
+            persistent=False,
+        )
 
         # Freeze parameters if requested
         if self.config["freeze_backbone"]:
@@ -350,34 +379,18 @@ class DINOv3(nn.Module):
 
     def preprocess_image(self, image_tensor):
         """
-        Preprocess image for DINOv3 using the proper processor.
+        ImageNet-normalize RGB on GPU. Training images are already IMAGE_SIZE.
 
         Args:
-            image_tensor: [B, 3, H, W] - Raw image tensor with values in [0, 1]
+            image_tensor: [B, 3, H, W] in [0, 1]
 
         Returns:
-            [B, 3, H, W] - Preprocessed tensor ready for DINOv3
+            [B, 3, H, W] — preprocessed tensor ready for DINOv3
         """
-        import PIL.Image
-
-        # Vectorized conversion to [0, 255] range and permute dimensions
-        # [B, 3, H, W] -> [B, H, W, 3]
-        img_batch = (image_tensor * 255).byte().permute(0, 2, 3, 1)  # [B, H, W, 3]
-
-        # Convert entire batch to numpy for PIL processing
-        img_numpy = img_batch.cpu().numpy()  # [B, H, W, 3]
-
-        # Create PIL images from the entire batch
-        pil_images = [
-            PIL.Image.fromarray(img_numpy[i], mode="RGB")
-            for i in range(img_numpy.shape[0])
-        ]
-
-        # Process entire batch at once using the processor
-        processed = self.processor(images=pil_images, return_tensors="pt")
-        processed_batch = processed["pixel_values"]  # [B, 3, H, W]
-
-        return processed_batch.to(image_tensor.device)
+        x = image_tensor.float()
+        mean = self._norm_mean.to(device=x.device, dtype=x.dtype)
+        std = self._norm_std.to(device=x.device, dtype=x.dtype)
+        return (x - mean) / std
 
 
 class DPTReassembleLayer(nn.Module):
@@ -694,6 +707,41 @@ class DPT_Decoder(nn.Module):
             )
 
         return rgb_output
+
+
+class MaskLocalRefiner(nn.Module):
+    """Restore pixel detail after the token-space decoder inside repair holes."""
+
+    def __init__(
+        self, channels: int = 48, depth: int = 4, residual_scale: float = 0.25
+    ):
+        super().__init__()
+        self.residual_scale = float(residual_scale)
+        self.stem = nn.Sequential(
+            nn.Conv2d(7, channels, kernel_size=3, padding=1),
+            nn.GELU(),
+        )
+        self.blocks = nn.ModuleList(
+            [
+                nn.Sequential(
+                    nn.Conv2d(channels, channels, kernel_size=3, padding=1),
+                    nn.GELU(),
+                    nn.Conv2d(channels, channels, kernel_size=3, padding=1),
+                )
+                for _ in range(depth)
+            ]
+        )
+        self.head = nn.Conv2d(channels, 3, kernel_size=3, padding=1)
+        nn.init.zeros_(self.head.weight)
+        nn.init.zeros_(self.head.bias)
+
+    def forward(
+        self, source_rgb: torch.Tensor, coarse_diffuse: torch.Tensor, mask: torch.Tensor
+    ) -> torch.Tensor:
+        features = self.stem(torch.cat([source_rgb, coarse_diffuse, mask], dim=1))
+        for block in self.blocks:
+            features = features + block(features)
+        return torch.tanh(self.head(features)) * self.residual_scale
 
 
 class UnReflect_Model(nn.Module):
@@ -1270,6 +1318,7 @@ class UnReflect_Model_TokenInpainter(UnReflect_Model):
         patch_size: int = 16,
         token_inpainter_cfg: dict | None = None,
         detach_inpainted_tokens_for_decoder: bool = True,
+        pixel_refiner_cfg: dict | None = None,
         suppress_sky: bool = False,
         sky_cfg: dict | None = None,
         **kwargs,
@@ -1280,6 +1329,14 @@ class UnReflect_Model_TokenInpainter(UnReflect_Model):
         self.detach_inpainted_tokens_for_decoder = bool(
             detach_inpainted_tokens_for_decoder
         )
+        pixel_refiner_cfg = dict(pixel_refiner_cfg or {})
+        self.pixel_refiner = None
+        if pixel_refiner_cfg.get("enabled", False):
+            self.pixel_refiner = MaskLocalRefiner(
+                channels=int(pixel_refiner_cfg.get("channels", 48)),
+                depth=int(pixel_refiner_cfg.get("depth", 4)),
+                residual_scale=float(pixel_refiner_cfg.get("residual_scale", 0.25)),
+            )
         # Sky suppression: drop detected sky from the inpaint mask so the token
         # inpainter never repaints the sky (which the highlight head otherwise
         # flags as a giant highlight). A per-forward `suppress_sky` in the input
@@ -1328,6 +1385,10 @@ class UnReflect_Model_TokenInpainter(UnReflect_Model):
 
         # Instantiate the TokenInpainter with filtered config
         self.token_inpaint = TokenInpainterClass(dim=dim, **filtered_cfg)
+        # v2: pass the DINO layer index to inpainters that accept it (layer embedding).
+        self._inpainter_accepts_layer_idx = (
+            "layer_idx" in inspect.signature(self.token_inpaint.forward).parameters
+        )
 
         # Load pretrained weights if path is specified and not empty
         if pretrained_path and pretrained_path != "":
@@ -1509,14 +1570,13 @@ class UnReflect_Model_TokenInpainter(UnReflect_Model):
             model_input_dict["inpaint_mask_threshold"] = threshold
         elif isinstance(model_input_dict, dict):  # Passed a dict as input
             # inpaint_mask_dilation: None/-1 → auto from rgb size; else dict wins over arg
-            if dilation in (None, -1):
-                model_input_dict["inpaint_mask_dilation"] = (
-                    model_input_dict["rgb"].shape[-1] // (self.patch_size * 4)
-                )
+            requested_dilation = model_input_dict.get("inpaint_mask_dilation", dilation)
+            if requested_dilation in (None, -1):
+                model_input_dict["inpaint_mask_dilation"] = model_input_dict[
+                    "rgb"
+                ].shape[-1] // (self.patch_size * 4)
             else:
-                model_input_dict["inpaint_mask_dilation"] = model_input_dict.get(
-                    "inpaint_mask_dilation", dilation
-                )
+                model_input_dict["inpaint_mask_dilation"] = requested_dilation
             if "inpaint_mask_threshold" not in model_input_dict:
                 model_input_dict["inpaint_mask_threshold"] = threshold
         model_input_dict["inpaint_mask_dilation"] = int(
@@ -1545,7 +1605,11 @@ class UnReflect_Model_TokenInpainter(UnReflect_Model):
             "inpaint_mask_override", outputs["highlight"]
         )
 
-        model_input_dict["inpaint_mask_dilation"] = model_input_dict["inpaint_mask_dilation"]+1 if model_input_dict["inpaint_mask_dilation"] % 2 == 0 else model_input_dict["inpaint_mask_dilation"]
+        model_input_dict["inpaint_mask_dilation"] = (
+            model_input_dict["inpaint_mask_dilation"] + 1
+            if model_input_dict["inpaint_mask_dilation"] % 2 == 0
+            else model_input_dict["inpaint_mask_dilation"]
+        )
         pixel_inpaint_mask = (
             torch.nn.functional.max_pool2d(
                 pixel_inpaint_mask.float(),
@@ -1563,7 +1627,9 @@ class UnReflect_Model_TokenInpainter(UnReflect_Model):
             model_input_dict.get("suppress_sky", getattr(self, "suppress_sky", False))
         )
         if suppress_sky:
-            sky_cfg = model_input_dict.get("sky_cfg", getattr(self, "sky_cfg", {})) or {}
+            sky_cfg = (
+                model_input_dict.get("sky_cfg", getattr(self, "sky_cfg", {})) or {}
+            )
             sky_mask = detect_sky_mask(x, **sky_cfg)  # (B,1,H,W) float, x in [0,1]
             if sky_mask.shape[-2:] != pixel_inpaint_mask.shape[-2:]:
                 sky_mask = F.interpolate(
@@ -1585,7 +1651,7 @@ class UnReflect_Model_TokenInpainter(UnReflect_Model):
             patch_inpaint_mask = feather_token_mask(
                 patch_inpaint_mask, radius_tokens=1, smoothstep=True
             )
-            
+
         patch_grid_size = int(patch_inpaint_mask.shape[1] ** 0.5)
         outputs["patch_mask"] = patch_inpaint_mask.reshape(
             -1, 1, patch_grid_size, patch_grid_size
@@ -1599,49 +1665,38 @@ class UnReflect_Model_TokenInpainter(UnReflect_Model):
 
         completed_tokens = []  # With gradients - for token loss
         completed_tokens_detached = []  # Detached - for decoders (prevents decoder loss from affecting TokenInpainter)
-        # Token-inpainter mask polarity. The TokenInpainter_Prior contract is
-        # True/1.0 = hole-to-inpaint (it overwrites True positions with the learned
-        # mask_token + clean-neighbour prior). The released checkpoint, however, was
-        # trained feeding the *visibility* mask (True = visible/teacher, False = hole) —
-        # i.e. with the polarity INVERTED vs the contract — so by default we keep that
-        # inversion for checkpoint compatibility. Set INPAINT_FEED_RAW_MASK=True
-        # (passed in as 'inpaint_feed_raw_mask') ONLY for a fresh-from-scratch run to
-        # feed the design-correct raw mask; this is INCOMPATIBLE with the released weights.
+        # TokenInpainter_Prior: True/1.0 = hole. Released v1 weights were trained
+        # on the inverted visibility mask; keep that only when inpaint_feed_raw_mask
+        # is False. Rewrite training sets INPAINT_FEED_RAW_MASK=True.
         feed_raw_mask = bool(model_input_dict.get("inpaint_feed_raw_mask", False))
+        inpainted_tokens = []
         for n, T in enumerate(tokens_list):  # (B,N,C)
             if feed_raw_mask:
-                # Design-correct: True/1.0 = hole/highlight to inpaint.
                 inpaint_arg = patch_inpaint_mask
             elif is_soft_mask:
                 inpaint_arg = 1.0 - patch_inpaint_mask  # [B, N] float in [0,1]
             else:
                 inpaint_arg = torch.logical_not(patch_inpaint_mask)  # [B, N] bool
-            T_inpainted = self.token_inpaint(T, inpaint_arg)
+            if getattr(self, "_inpainter_accepts_layer_idx", False):
+                T_inpainted = self.token_inpaint(T, inpaint_arg, layer_idx=n)
+            else:
+                T_inpainted = self.token_inpaint(T, inpaint_arg)
+            inpainted_tokens.append(T_inpainted)
 
-            # Blend: keep teacher tokens on context; use predicted tokens on masked patches
             if is_soft_mask:
-                # Soft blending: patch_inpaint_mask=1.0 → use T_inpainted, patch_inpaint_mask=0.0 → use T
-                patch_inpaint_mask_expanded = patch_inpaint_mask.unsqueeze(
-                    -1
-                )  # [B, N, 1]
+                patch_inpaint_mask_expanded = patch_inpaint_mask.unsqueeze(-1)
                 T_comp = (
                     patch_inpaint_mask_expanded * T_inpainted
                     + (1.0 - patch_inpaint_mask_expanded) * T
-                )  # (B,N,C)
+                )
             else:
-                # Putting the inpainted tokens where the patch_inpaint_mask is 1
-                T_comp = torch.where(
-                    patch_inpaint_mask.unsqueeze(-1), T_inpainted, T
-                )  # (B,N,C)
+                T_comp = torch.where(patch_inpaint_mask.unsqueeze(-1), T_inpainted, T)
 
-            # Store with gradients for token loss
             completed_tokens.append(T_comp)
-            # Store detached version for decoders (prevents decoder loss gradients from reaching TokenInpainter)
             completed_tokens_detached.append(T_comp.detach())
 
-        # Store tokens_completed WITH gradients for token loss computation
         outputs["tokens_completed"] = completed_tokens
-        outputs["tokens_inpainted"] = T_inpainted
+        outputs["tokens_inpainted"] = inpainted_tokens
         outputs["tokens_input"] = tokens_list
 
         # 4) Decode. By default the inpainter is shielded from decoder gradients
@@ -1656,5 +1711,15 @@ class UnReflect_Model_TokenInpainter(UnReflect_Model):
             if name == "highlight":
                 continue
             outputs[name] = dec(decoder_input_tokens)
+
+        if self.pixel_refiner is not None and "diffuse" in outputs:
+            coarse_diffuse = outputs["diffuse"]
+            mask = outputs["highlight_mask"]
+            residual = self.pixel_refiner(x, coarse_diffuse, mask)
+            refined_diffuse = (coarse_diffuse + residual).clamp(0, 1)
+            # Keep every non-repair pixel identical to the source image.
+            outputs["diffuse_base"] = coarse_diffuse
+            outputs["refinement_residual"] = residual
+            outputs["diffuse"] = refined_diffuse * mask + x * (1.0 - mask)
 
         return outputs

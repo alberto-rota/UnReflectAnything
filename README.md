@@ -20,6 +20,14 @@ UnReflectAnything works on both natural indoor and surgical/endoscopic domain da
 > [!IMPORTANT]
 > The maintainers are still working on an official API and Weights release for UnReflectAnything. In v1.0.2 the model is available from the API with `pretrained=False` by deafault, and forecefully setting it `True` will display a warning and weights will not be downloaded. Stay tuned for the official release!
 
+## What's new in v2
+UnReflectAnything v2 keeps the v1 idea (synthetic specularities, supervision in DINOv3 feature space) and upgrades the supervision, the data pipeline and the optimisation. Every feature is config-gated with v1 defaults; `config/train_v2.yaml` is the full recipe and [CHANGELOG.md](CHANGELOG.md) documents every key.
+
+- **Physically-based highlight synthesis**: tinted light sources, additive compositing with sensor clipping (saturated cores, colour fringes), multiple lights per image, bloom halos, and a difficulty curriculum.
+- **Data**: train-time augmentation, domain-balanced sampling that puts in-the-wild photographs (COCO, Places365, ADE20K, DIV2K) and synthetic indoor renders (Hypersim) at the centre of every epoch, filtering of frames dominated by real highlights, and a generic `IMAGEFOLDER` dataset for your own frames.
+- **Model & training**: per-layer embedding in the shared token inpainter, bf16 mixed precision, EMA weights, and a hole-focused diffuse loss.
+- **Tooling**: `python preview_highlights.py --images <dir>` renders a v1-vs-v2 grid of the synthetic supervision before you spend GPU hours.
+
 ## Installation
 ```bash
 pip install unreflectanything
@@ -72,6 +80,24 @@ Refer to the [Wiki](https://github.com/alberto-rota/UnReflectAnything/wiki) to g
 | `completion` | Print or install shell completion (bash/zsh) | `ura completion bash` |
 
 Training, testing, and evaluation are available via the [Python API](https://github.com/alberto-rota/UnReflectAnything/wiki); see the [Wiki](https://github.com/alberto-rota/UnReflectAnything/wiki) for details.
+
+## Live experiment tracking with MLCP
+
+Research training runs integrate with [MLCP](https://github.com/alberto-rota/mlcp)
+by default. MLCP stores local metrics in SQLite and exposes them to an MCP client
+while training is running. W&B remains independent and continues to work as before.
+
+Start the server in a separate terminal or configure it as an MCP server:
+
+```bash
+mlcp serve
+```
+
+The training process logs batch and epoch scalars on rank 0. An MCP client can
+request a graceful stop with the `request_stop` tool, or adjust supported live
+controls such as `lr` and `lr/group_0`. To disable MLCP for a run, add
+`--MLCP_ENABLED=False` to the training command. The database location can be
+changed with `MLCP_DIR`.
 
 ## Python API
 
