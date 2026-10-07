@@ -250,6 +250,9 @@ def optimizers(model, config):
     pixel_refiner_cfg = config.MODEL.get("PIXEL_REFINER", {})
     pixel_refiner_enabled = bool(pixel_refiner_cfg.get("ENABLED", False))
     pixel_refiner_lr = pixel_refiner_cfg.get("LR", None)
+    student_cfg = config.MODEL.get("LATENT_STUDENT", {}) or {}
+    student_enabled = bool(student_cfg.get("ENABLED", False))
+    student_lr = student_cfg.get("LR", None)
 
     # Get decoder-specific learning rates from config
     decoder_lrs = {}
@@ -265,6 +268,8 @@ def optimizers(model, config):
         missing_lrs.append("TOKEN_INPAINTER_LR")
     if pixel_refiner_enabled and pixel_refiner_lr is None:
         missing_lrs.append("PIXEL_REFINER.LR")
+    if student_enabled and student_lr is None:
+        missing_lrs.append("LATENT_STUDENT.LR")
     for decoder_name, decoder_lr in decoder_lrs.items():
         if decoder_lr is None:
             missing_lrs.append(f"DECODER_LR for '{decoder_name}'")
@@ -288,6 +293,7 @@ def optimizers(model, config):
     encoder_params = []
     token_params = []
     pixel_refiner_params = []
+    student_params = []
     decoder_param_groups = {}  # decoder_name -> list of params
 
     for name, p in effective_model.named_parameters():
@@ -299,6 +305,8 @@ def optimizers(model, config):
             token_params.append(p)
         elif name.startswith("pixel_refiner."):
             pixel_refiner_params.append(p)
+        elif name.startswith("latent_student."):
+            student_params.append(p)
         elif name.startswith("decoders."):
             # Extract decoder name from parameter name (format: "decoders.{decoder_name}.{rest}")
             parts = name.split(".")
@@ -370,6 +378,20 @@ def optimizers(model, config):
                 }
             )
             param_group_components.append("Pixel Refiner")
+
+    if len(student_params) > 0:
+        if not student_enabled or float(student_lr) == 0.0:
+            for p in student_params:
+                p.requires_grad = False
+        else:
+            param_groups.append(
+                {
+                    "params": student_params,
+                    "lr": float(student_lr),
+                    "weight_decay": weight_decay,
+                }
+            )
+            param_group_components.append("Latent Student")
 
     # Add decoder groups with their specific learning rates
     for decoder_name, decoder_params in decoder_param_groups.items():

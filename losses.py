@@ -135,6 +135,10 @@ class UnReflectLoss(nn.Module):
         weight_dataset_hole_brightness: float = 0.0,  # Ring-relative bound in dataset holes
         dataset_hole_margin: float = 0.05,
         dataset_hole_ring: int = 17,
+        # JEPA latent student: token loss on clean-teacher tokens OUTSIDE the
+        # hole (only trainable with a latent student), per-layer normalisation.
+        weight_token_context: float = 0.0,
+        token_normalize_layers: bool = False,
         **kwargs,
     ):
         super().__init__()
@@ -222,7 +226,9 @@ class UnReflectLoss(nn.Module):
         self.token_inpaint_loss = TokenInpaintLoss(
             token_feat_alpha=token_feat_alpha,
             layer_weights=token_layer_weights,
+            normalize_layers=token_normalize_layers,
         )
+        self.weight_token_context = float(weight_token_context)
 
         self.diffuse_highlight_penalty_loss = DiffuseHighlightPenaltyLoss(
             brightness_threshold=diffuse_hl_threshold,
@@ -506,6 +512,17 @@ class UnReflectLoss(nn.Module):
         else:
             losses["TokenInpaint"] = torch.zeros(())
 
+        # JEPA context term: every token with a clean teacher outside the hole.
+        if self.weight_token_context > 0:
+            patch_context_mask = patch_supervision_mask.bool() & ~patch_inpaint_mask.bool()
+            losses["TokenContext"] = self.token_inpaint_loss(
+                prediction["tokens_completed"],
+                ground_truth["tokens_teacher"],
+                patch_context_mask,
+            )
+        else:
+            losses["TokenContext"] = torch.zeros(())
+
         # ====================================================================
         # Diffuse highlight penalty loss
         # ====================================================================
@@ -578,6 +595,7 @@ class UnReflectLoss(nn.Module):
         # Regularization and consistency losses
         total = total + self.weight_seam * losses["Seam"]
         total = total + self.weight_token_inpaint * losses["TokenInpaint"]
+        total = total + self.weight_token_context * losses["TokenContext"]
         total = total + self.weight_diffuse_highlight_penalty * losses["HPenalty"]
         total = total + self.weight_ring_consistency * losses["RingConsistency"]
         total = total + self.weight_diffuse_inhole * losses["DiffuseInHole"]

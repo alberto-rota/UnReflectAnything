@@ -721,9 +721,14 @@ class TokenInpaintLoss(nn.Module):
         - Loss is a weighted mean over DINO layers.
     """
 
-    def __init__(self, token_feat_alpha: float = 0.5, layer_weights=None):
+    def __init__(
+        self, token_feat_alpha: float = 0.5, layer_weights=None, normalize_layers=False
+    ):
         super().__init__()
         self.token_feat_alpha = token_feat_alpha
+        # JEPA: divide each layer's L1 by its teacher's mean |token| so layer 3
+        # and layer 12 weigh the same regardless of feature scale.
+        self.normalize_layers = bool(normalize_layers)
         self.cos_sim = nn.CosineSimilarity(dim=-1)
         # v2: optional per-layer weights (same length as the token lists).
         # None = uniform average over layers (v1).
@@ -787,6 +792,8 @@ class TokenInpaintLoss(nn.Module):
 
             # Combined L1 and cosine distance
             l1 = (Tc_m - Tt_m).abs().mean()
+            if self.normalize_layers:
+                l1 = l1 / Tt_m.detach().abs().mean().clamp_min(1e-6)
             cosd = 1.0 - self.cos_sim(Tc_m, Tt_m).mean()
             w = weights[li] if weights is not None else 1.0
             w_sum += w

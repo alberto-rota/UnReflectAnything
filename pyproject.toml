@@ -108,6 +108,7 @@ py-modules = [
   "geometry",
   "highlight_render",
   "inference",
+  "latent_student",
   "logger",
   "mat_token_inpainter",
   "loss_utils",

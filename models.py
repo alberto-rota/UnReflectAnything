@@ -1351,11 +1351,17 @@ class UnReflect_Model_TokenInpainter(UnReflect_Model):
         sky_cfg: dict | None = None,
         inpaint_composite_feather: int = 0,
         unmix_cfg: dict | None = None,
+        latent_student_cfg: dict | None = None,
         **kwargs,
     ):
         super().__init__(
             dinov3=dinov3, decoders=decoders, patch_size=patch_size, **kwargs
         )
+        # JEPA context encoder (latent_student.py): LoRA on the frozen DINOv3
+        # that feeds the inpainter and diffuse readout. Off = frozen tokens.
+        from latent_student import build_latent_student
+
+        self.latent_student = build_latent_student(self.dinov3, latent_student_cfg)
         # Unmix-then-inpaint composite (needs a "radiance" decoder). Faint
         # highlights are subtracted in linear RGB, keeping the source texture;
         # only pixels the sensor clipped take the token-inpainted repair.
@@ -1710,6 +1716,13 @@ class UnReflect_Model_TokenInpainter(UnReflect_Model):
         if just_extract_tokens:
             return tokens_list
         outputs = {}
+        # The detector and radiance heads read the frozen tokens: they need the
+        # highlight. The inpainter and diffuse readout read the student tokens,
+        # trained to match the clean image's frozen tokens everywhere.
+        context_tokens = tokens_list
+        if getattr(self, "latent_student", None) is not None:
+            context_tokens = self.latent_student(rgb_in)
+            outputs["tokens_base"] = tokens_list
 
         ### FIRST: Predict soft highlight mask in image space
         if "highlight" not in self.decoders:
@@ -1822,7 +1835,7 @@ class UnReflect_Model_TokenInpainter(UnReflect_Model):
             model_input_dict.get("inpaint_feed_raw_mask", False)
         )
         inpainted_tokens = []
-        for n, T in enumerate(tokens_list):  # (B,N,C)
+        for n, T in enumerate(context_tokens):  # (B,N,C)
             if feed_raw_mask:
                 inpaint_arg = gate_patch if is_soft_mask else patch_inpaint_mask
             elif is_soft_mask:
@@ -1846,7 +1859,7 @@ class UnReflect_Model_TokenInpainter(UnReflect_Model):
 
         outputs["tokens_completed"] = completed_tokens
         outputs["tokens_inpainted"] = inpainted_tokens
-        outputs["tokens_input"] = tokens_list
+        outputs["tokens_input"] = context_tokens
 
         # 4) Decode. By default the inpainter is shielded from decoder gradients
         # (set DETACH_INPAINTED_TOKENS_FOR_DECODER: False at end2end to let decoder

@@ -1,0 +1,50 @@
+# JEPA variant of v2 round 3: train the context encoder, not only the predictor.
+#
+# The token losses already follow JEPA (predictor -> stop-grad target = frozen
+# DINOv3 tokens of the clean image). What was missing is a trainable context
+# encoder: every token outside the hole was the highlighted image's own feature
+# (falloff, bloom, attention leakage), no loss could change it, and the frozen
+# diffuse readout mixes those neighbours into every repaired pixel at the seam.
+#   -> MODEL.LATENT_STUDENT: LoRA on DINOv3 blocks 0-11 (the only blocks that
+#      reach layers 3/6/9/12). Its tokens feed the inpainter and the diffuse
+#      readout; the highlight and radiance heads keep reading the frozen tokens,
+#      which still carry the highlight. Target = frozen DINOv3, never an EMA of
+#      the student: the frozen DPT is only valid in DINOv3's token space.
+#   -> WEIGHT_TOKEN_CONTEXT: token loss on every clean-teacher token outside the
+#      hole (latent denoising), next to the in-hole TokenInpaint term.
+#   -> TOKEN_NORMALIZE_LAYERS: per-layer L1 divided by the teacher's mean |token|.
+#   -> Prior layer embedding (zero-init, exact warm start).
+# Not enabled here: JEPA_BLOCK_MASKS. The TOP-observed Prior is fed the inverted
+# mask and reads the hole token itself, so a clean block would teach identity
+# (engine.py refuses that combination). See train_top_mat_jepa_probe.yaml.
+#
+# Warm start = round 3's (round 2 best EMA); the adapters start at identity.
+# Point INIT_WEIGHTS at round 3's best once it exists to compare like for like.
+#
+# Launch only when the GPU is free (shared GB10, 40 GB GPU cap):
+#   setsid nohup scripts/launch_capped.sh tmp/v2_jepa_r3/train.log \
+#     config/train_v2_jepa_r3.yaml > /dev/null 2>&1 < /dev/null &
+BASE_CONFIG: train_v2_pbr_prior_24h_r3.yaml
+
+parameters:
+  NOTES:
+    value: "v2 round 3 + JEPA latent student: LoRA context encoder vs frozen DINOv3 clean-image targets, all-token latent loss, per-layer normalisation, Prior layer embedding"
+
+  MODEL:
+    value:
+      LATENT_STUDENT:
+        ENABLED: True
+        RANK: 16
+        ALPHA: 16
+        DROPOUT: 0.0
+        TARGETS: [q_proj, k_proj, v_proj, o_proj, up_proj, down_proj]
+        BLOCKS: null  # null = every block up to the deepest selected layer
+        GRADIENT_CHECKPOINTING: True
+        LR: 1.0e-4
+      TOKEN_INPAINTER:
+        USE_LAYER_EMBEDDING: True
+
+  WEIGHT_TOKEN_CONTEXT:
+    value: 0.5
+  TOKEN_NORMALIZE_LAYERS:
+    value: True
