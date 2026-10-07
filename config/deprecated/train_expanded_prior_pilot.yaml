@@ -1,0 +1,45 @@
+BASE_CONFIG: train_expanded.yaml
+parameters:
+  MODEL:
+    value:
+      DECODERS:
+        diffuse:
+          DECODER_LR: 0.0
+      TOKEN_INPAINTER:
+        PREDICT_PRIOR_RESIDUAL: True
+      DETACH_INPAINTED_TOKENS_FOR_DECODER: True
+  DATASETS:
+    value:
+      COCO:
+        SAMPLE_EVERY_N: 1000
+      ADE20K:
+        SAMPLE_EVERY_N: 200
+      HYPERSIM:
+        SAMPLE_EVERY_N: 1
+      PLACES365:
+        SAMPLE_EVERY_N: 100
+      DIV2K:
+        SAMPLE_EVERY_N: 20
+      FLICKR2K:
+        SAMPLE_EVERY_N: 10
+      IMAGEFOLDER:
+        SAMPLE_EVERY_N: 20
+  DATASET_SAMPLING:
+    value:
+      SAMPLES_PER_EPOCH: 512
+  EPOCHS:
+    value: 4
+  BATCH_SIZE:
+    value: 2
+  NUM_WORKERS:
+    value: 2
+  WARMUP:
+    value: 16
+  INPAINT_MASK_DILATION:
+    value: 15
+  DATASET_HIGHLIGHT_ENABLED:
+    value: False
+  NO_WANDB:
+    value: True
+  NOTES:
+    value: "expanded-seven-domain-subset-prior-residual-frozen-decoder-2048-draws-dilation15"

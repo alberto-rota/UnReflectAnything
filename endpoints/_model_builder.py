@@ -227,6 +227,13 @@ def create_model_from_config_minimal(
                     "RETURN_SELECTED_LAYERS", [3, 6, 9, 12]
                 )
             ),
+            "hidden_dim": token_inpainter_config.get("HIDDEN_DIM", 256),
+            "window_sizes": token_inpainter_config.get(
+                "WINDOW_SIZES", [7, 14, 14, 14, 7]
+            ),
+            "gradient_checkpointing": token_inpainter_config.get(
+                "GRADIENT_CHECKPOINTING", True
+            ),
         }
         model_kwargs["token_inpainter_cfg"] = token_inpainter_cfg
         model_kwargs["detach_inpainted_tokens_for_decoder"] = model_config.get(
@@ -235,6 +242,7 @@ def create_model_from_config_minimal(
         pixel_refiner_config = model_config.get("PIXEL_REFINER", {})
         model_kwargs["pixel_refiner_cfg"] = {
             "enabled": bool(pixel_refiner_config.get("ENABLED", False)),
+            "architecture": pixel_refiner_config.get("ARCHITECTURE", "local"),
             "channels": pixel_refiner_config.get("CHANNELS", 48),
             "depth": pixel_refiner_config.get("DEPTH", 4),
             "residual_scale": pixel_refiner_config.get("RESIDUAL_SCALE", 0.25),

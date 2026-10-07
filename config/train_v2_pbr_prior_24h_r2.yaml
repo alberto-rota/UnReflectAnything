@@ -1,0 +1,46 @@
+# Round 2 of the 24h v2 run: fix the repair artifacts seen in rich-frost-1211.
+#
+# Observed in rich-frost-1211 panels (tmp/v2_24h/inspect/):
+#   1. Pure-black blobs inside repairs on dark surfaces. The frozen diffuse DPT ends
+#      in a sigmoid; completed tokens drive its logits to ~-4.2 there, while the same
+#      decoder on clean-image tokens gives ~-1.65 (no black).
+#      -> let the diffuse decoder's final RGB head train at a low LR so the in-hole RGB
+#         loss can correct those outputs (feature/fusion blocks stay frozen).
+#   2. Hard seams / bright-dark fringes along the hole outline: binary paste-back with
+#      no dilation leaves sub-threshold highlight remnants just outside the hole.
+#      -> dilate the hole (5 px kernel) and feather the paste-back (4 px linear ramp).
+#   Large-hole smudges are a minority (median synthetic hole 4% of the image, 1% of
+#   batches > 25%), so the renderer is unchanged to keep this run interpretable.
+#
+# Warm start from rich-frost-1211's best EMA weights; optimizer, LR schedule, EMA
+# and W&B start fresh. Same data, renderer, budget and memory limits as round 1.
+#
+# Launch only after rich-frost-1211 has finished (shared GB10, 40 GB GPU cap):
+#   setsid nohup scripts/launch_capped.sh tmp/v2_24h_r2/train.log \
+#     config/train_v2_pbr_prior_24h_r2.yaml > /dev/null 2>&1 < /dev/null &
+BASE_CONFIG: train_v2_pbr_prior_24h.yaml
+
+parameters:
+  NOTES:
+    value: "v2 24h round 2: warm start from rich-frost-1211; trainable diffuse RGB head (black blobs); hole dilation 5 + 4px feathered paste-back (seams)"
+  INIT_WEIGHTS:
+    value: "$RESULTS_DIR/rich-frost-1211/models/full_model_weights.pt"
+
+  MODEL:
+    value:
+      DECODERS:
+        diffuse:
+          DECODER_LR: 5.0e-5  # Same low rate as the highlight RGB head.
+          NUM_FUSION_BLOCKS_TRAINABLE: 0  # Reassembly + fusion stay the pretrained token->RGB map.
+          TRAIN_RGB_HEAD: True  # Only the final RGB head adapts to completed tokens.
+        highlight:
+          # Round 1 configured "fusion frozen, RGB head only", but a bug in
+          # utilities/config.py dropped these keys, so the WHOLE highlight decoder
+          # trained. Keep that actual round-1 behaviour so this run changes one thing.
+          NUM_FUSION_BLOCKS_TRAINABLE: null
+          TRAIN_RGB_HEAD: null
+
+  INPAINT_MASK_DILATION:
+    value: 5  # Was 1. Covers sub-threshold highlight remnants at the hole boundary.
+  INPAINT_COMPOSITE_FEATHER:
+    value: 4  # Linear blend ramp (px) outside the hole; interior stays fully repaired.

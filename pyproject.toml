@@ -34,20 +34,37 @@ classifiers = [
 ]
 dependencies = [
     "dill==0.4.1",
-    "mlcp @ git+https://github.com/alberto-rota/mlcp.git",
+    "mlcp",
     "dotmap==1.3.30",
     "fvcore==0.1.5.post20221221",
+    "h5py==3.16.0",
     "natsort==8.4.0",
-    "numpy==2.4.2",
+    "numpy==2.4.6",
     "opencv-python==4.13.0.92",
-    "pillow==12.1.1",
+    "pillow==12.3.0",
     "protobuf==6.33.5",
     "python-dotenv==1.2.1",
     "pyyaml==6.0.3",
-    "torch==2.9.1",
-    "torchvision==0.24.1",
+    "torch==2.14.0",
+    "torchvision==0.29.0",
     "tqdm==4.67.3",
     "transformers",
+    "debugpy==1.8.20",
+    "rich==14.3.2",
+    "pandas==3.0.0",
+    "scipy==1.17.0",
+    "scikit-learn==1.8.0",
+    "huggingface-hub==0.36.2",
+    "jupyter==1.1.1",
+    "lovely-tensors==0.1.21",
+    "lpips==0.1.4",
+    "matplotlib==3.10.8",
+    "moge",
+    "paramiko==4.0.0",
+    "piq==0.8.0",
+    "rerun-sdk==0.29.1",
+    "scikit-image==0.26.0",
+    "wandb==0.24.2",
 ]
 
 [project.scripts]
@@ -65,13 +82,16 @@ Repository = "https://github.com/alberto-rota/UnReflectAnything"
 Issues = "https://github.com/alberto-rota/UnReflectAnything/issues"
 
 [[tool.uv.index]]
-name = "testpypi"
-url = "https://test.pypi.org/simple/"
-publish-url = "https://test.pypi.org/legacy/"
+name = "pytorch-cu130"
+url = "https://download.pytorch.org/whl/cu130"
 explicit = true
-
 [tool.uv.sources]
+torch = { index = "pytorch-cu130" }
+torchvision = { index = "pytorch-cu130" }
+mlcp = { git = "https://github.com/alberto-rota/mlcp.git" }
+moge = { git = "https://github.com/microsoft/MoGe.git" }
 transformers = { git = "https://github.com/huggingface/transformers", rev = "2fe43376cdde02b7ffcf117e6eb9aa4375fb2dd1" }
+
 
 [tool.setuptools]
 include-package-data = true
@@ -89,6 +109,7 @@ py-modules = [
   "highlight_render",
   "inference",
   "logger",
+  "mat_token_inpainter",
   "loss_utils",
   "losses",
   "main",

@@ -1,0 +1,62 @@
+# Bounded diagnostic run for the TOP-style MAT mask and RGB repair path.
+# Keep this experiment separate from the 896px full-scale recipe.
+BASE_CONFIG: train_top_mat.yaml
+REPLACE_PARAMETERS: [DATASETS]
+
+parameters:
+  NOTES:
+    value: "TOP+MAT RGB-change-mask probe 448px COCO 128 steps; inspect masks/panels"
+  MODEL:
+    value:
+      # Historical replacement-MAT probe, held fixed for comparison.
+      TOKEN_INPAINTER:
+        TOKEN_INPAINTER_CLASS: TokenInpainter_MAT
+        WINDOW_SIZES: [7, 7, 7, 7, 7]
+      RGB_ENCODER:
+        IMAGE_SIZE: 448
+      DECODERS:
+        diffuse:
+          OUTPUT_IMAGE_SIZE: [448, 448]
+        highlight:
+          OUTPUT_IMAGE_SIZE: [448, 448]
+          DECODER_LR: 5.0e-4
+          NUM_FUSION_BLOCKS_TRAINABLE: null
+          TRAIN_RGB_HEAD: null
+  HIGHLIGHT_FALLOFF:
+    value: 0.0
+  VAL_HIGHLIGHT_FALLOFF:
+    value: 0.0
+  HLREG_USE_LOGITS_BCE:
+    value: False
+  TRAIN_DATASET_HIGHLIGHTS_AS_HOLES:
+    value: True  # Historical probes reproduced the flawed brightness-based target.
+  HLREG_MASK_DATASET_HIGHLIGHTS:
+    value: False
+  DATASETS:
+    value:
+      COCO:
+        TRAIN_SCENES: ["train2017"]
+        VAL_SCENES: ["val2017"]
+        TARGET_SIZE: [448, 448]
+        RESIZE_MODE: "resize+crop"
+        SAMPLE_EVERY_N: 3
+        LOAD_RGB_ONLY: True
+  DATASET_SAMPLING:
+    value:
+      MODE: balanced
+      SAMPLES_PER_EPOCH: 256
+      REPLACEMENT: True
+      WEIGHTS:
+        COCO: 1.0
+  BATCH_SIZE:
+    value: 2
+  GRADIENT_ACCUMULATION_STEPS:
+    value: 4
+  NUM_WORKERS:
+    value: 2
+  EPOCHS:
+    value: 1
+  IMAGE_LOG_INTERVAL:
+    value: 16
+  MLCP_ENABLED:
+    value: False

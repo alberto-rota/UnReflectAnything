@@ -152,7 +152,7 @@ def build_render_kwargs(
     else:
         params = dict(
             highlight_falloff=_cfg_get(config, "HIGHLIGHT_FALLOFF", 0.0),
-            highlight_density=_cfg_get(config, "HIGHLIGHT_DENSITY", 1.0),
+            highlight_density=_cfg_get(config, "HIGHLIGHT_DENSITY", 0.0),
             surface_roughness=config.SURFACE_ROUGHNESS,
             intensity=config.INTENSITY,
             light_color_jitter=float(_cfg_get(config, "LIGHT_COLOR_JITTER", 0.0)),
@@ -162,6 +162,20 @@ def build_render_kwargs(
         lhl = _as_dict(_cfg_get(config, "LARGE_HIGHLIGHTS", None))
 
     params["composite_mode"] = str(_cfg_get(config, "HIGHLIGHT_COMPOSITE", "over"))
+    params["rendering_model"] = str(
+        _cfg_get(config, "HIGHLIGHT_RENDERER", "blinn_phong")
+    )
+    if params["rendering_model"] == "ggx":
+        pbr = _as_dict(_cfg_get(config, "PBR_HIGHLIGHTS", None))
+        if freeze_val_hl:
+            pbr.update(_as_dict(_cfg_get(config, "VAL_PBR_HIGHLIGHTS", None)))
+        params.update(
+            pbr_roughness=pbr.get("ROUGHNESS", [0.12, 0.4]),
+            pbr_f0=float(pbr.get("F0", 0.04)),
+            pbr_light_radius=pbr.get("LIGHT_RADIUS", [0.02, 0.12]),
+            pbr_material_variation=float(pbr.get("MATERIAL_VARIATION", 0.2)),
+            pbr_shadow_steps=int(pbr.get("SHADOW_STEPS", 0)),
+        )
     params["bloom_sigma"] = float(bloom.get("SIGMA", 0.0) or 0.0)
     params["bloom_strength"] = float(bloom.get("STRENGTH", 0.0) or 0.0)
     params["light_sampling_ranges"] = dict(
@@ -226,8 +240,5 @@ def build_render_kwargs(
             params.update(
                 intensity=0.0,
                 large_highlight_prob=0.0,
-                return_dataset_highlights=False,
-                dataset_highlight_dilation=None,
-                dataset_highlight_threshold=None,
             )
     return params, freeze_val_hl, val_seed

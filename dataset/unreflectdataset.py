@@ -87,6 +87,10 @@ class UnReflectAnything_Dataset(Dataset):
         return_metadata: bool = False,  # If True, include file paths in returned dictionary
         # Paired highlight images (grayscale, same name as diffuse in highlight_dir)
         load_highlight: bool = False,
+        # The diffuse folder is a rendered highlight-free target for the RGB
+        # (Hypersim). The engine then supervises the real pair instead of
+        # rendering synthetic highlights. Exposed per sample as 'paired_gt'.
+        paired_gt: bool = False,
         # Deprecated parameters (for backward compatibility)
         # Highlight detection (optional)
         highlight_enable: bool = False,
@@ -114,6 +118,7 @@ class UnReflectAnything_Dataset(Dataset):
         self.load_rgb_only = load_rgb_only
         self.return_metadata = return_metadata
         self.load_highlight = load_highlight
+        self.paired_gt = bool(paired_gt)
         self.rgb_dir_name = rgb_dir_name
         self.pol_dir_name = pol_dir_name
         self.diffuse_dir_name = diffuse_dir_name
@@ -1074,6 +1079,7 @@ class UnReflectAnything_Dataset(Dataset):
             - Polarization data: 'I0', 'I45', 'I90', 'I135', 'S0', 'S1', 'S2', 'DoLP', 'AoP', 'f_spec' (if available)
             - Image data: 'raw', 'specular', 'diffuse' (with backward-compatible alias 'rgb' == 'raw')
             - Optional 'highlight': [1, H, W] grayscale tensor (if load_highlight=True and highlight file exists)
+            - 'paired_gt': bool scalar, True when 'diffuse' is a real highlight-free target
             - Camera data: 'intrinsics' [3, 3]
             - File paths: 'filepaths' dict with keys 'raw_path', 'pol_path', 'diffuse_path', 'intrinsics_path' (if return_metadata=True)
             All image tensors have shape [C, H, W] where H, W match target_size if specified
@@ -1249,6 +1255,8 @@ class UnReflectAnything_Dataset(Dataset):
 
         if self.transform:
             sample = self.transform(sample)
+        # Every dataset sets the key so mixed batches collate.
+        sample["paired_gt"] = torch.tensor(self.paired_gt and diffuse_path is not None)
 
         # Add file paths if requested
         if self.return_metadata:

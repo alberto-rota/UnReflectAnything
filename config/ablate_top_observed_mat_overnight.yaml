@@ -1,0 +1,27 @@
+# Equal-budget comparison to the 10-epoch TOP-observed Prior run. This keeps
+# the data, renderer, supervision, seed, and monitoring subset fixed while
+# replacing only the inpainter's internal observed-token handling.
+BASE_CONFIG: ablate_top_observed_mat.yaml
+
+parameters:
+  NOTES:
+    value: "overnight matched TOP-observed MAT 448px COCO, fixed 128-batch validation"
+  EPOCHS:
+    value: 10
+  DATASET_SAMPLING:
+    value:
+      SAMPLES_PER_EPOCH: 2048
+  MAX_VALIDATION_BATCHES:
+    value: 128
+  SAVE_INTERVAL:
+    value: 1
+  IMAGE_LOG_INTERVAL:
+    value: 128
+  LOG_INTERVAL:
+    value: 50
+  WANDB_LOG_INTERVAL:
+    value: 10
+  MODEL_WATCHER_FREQ_WANDB:
+    value: 500
+  MLCP_ENABLED:
+    value: True

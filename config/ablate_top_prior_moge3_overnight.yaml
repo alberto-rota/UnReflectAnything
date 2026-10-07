@@ -1,0 +1,11 @@
+# Fresh MoGe 3 training: changing the synthetic geometry source invalidates a
+# direct continuation from a MoGe 2 checkpoint.
+BASE_CONFIG: train_top_prior_overnight.yaml
+
+parameters:
+  NOTES:
+    value: "overnight TOP-observed Prior with MoGe 3 ViT-L geometry, fixed 128-batch validation"
+  MOGE_MODEL:
+    value: "Ruicheng/moge-3-vitl"
+  MLCP_ENABLED:
+    value: True

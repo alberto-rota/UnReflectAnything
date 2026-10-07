@@ -655,3 +655,59 @@ def load_pretrained(
     if verbose:
         print("[SUCCESS]  Model loaded and ready for inference")
     return model
+
+
+def load_warm_start(model, state_dict, copy_prefixes=None):
+    """Load ``INIT_WEIGHTS`` strictly, except for modules the checkpoint lacks.
+
+    Every checkpoint key must exist in the model with the same shape. Model keys
+    missing from the checkpoint are allowed only when ``copy_prefixes`` seeds
+    them (``{"decoders.radiance.": "decoders.highlight."}`` copies the trained
+    highlight decoder into a new radiance decoder; a 1-channel output layer is
+    repeated to N channels) or they belong to a module new in this recipe, which
+    keeps its constructor initialization. All of them are logged.
+
+    Args:
+        model: Unwrapped model.
+        state_dict: Checkpoint ``model_state_dict``.
+        copy_prefixes: Mapping new-module prefix -> checkpoint prefix.
+
+    Returns:
+        (copied keys, keys that kept their initialization)
+    """
+    own = model.state_dict()
+    unexpected = [k for k in state_dict if k not in own]
+    mismatched = [
+        k for k in state_dict if k in own and state_dict[k].shape != own[k].shape
+    ]
+    if unexpected or mismatched:
+        raise RuntimeError(
+            f"INIT_WEIGHTS does not fit the model: unexpected {unexpected[:5]}, "
+            f"shape mismatch {mismatched[:5]}"
+        )
+    merged = dict(state_dict)
+    copied, kept = [], []
+    for key in own:
+        if key in merged:
+            continue
+        source = None
+        for new_prefix, old_prefix in (copy_prefixes or {}).items():
+            if key.startswith(new_prefix):
+                source = old_prefix + key[len(new_prefix) :]
+                break
+        value = state_dict.get(source) if source else None
+        if value is not None and value.shape == own[key].shape:
+            merged[key] = value
+            copied.append(key)
+        elif (
+            value is not None
+            and value.shape[0] == 1
+            and value.shape[1:] == own[key].shape[1:]
+        ):
+            merged[key] = value.repeat(own[key].shape[0], *([1] * (value.ndim - 1)))
+            copied.append(key)
+        else:
+            merged[key] = own[key]
+            kept.append(key)
+    model.load_state_dict(merged, strict=True)
+    return copied, kept

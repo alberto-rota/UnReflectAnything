@@ -1,0 +1,23 @@
+# Matched 448px COCO ablation. Fixed dataset, renderer, teacher, decoder,
+# detector, seed, batch/update count; only the inpainter and its mask contract
+# differ in the two child configs.
+BASE_CONFIG: train_top_mat_synthetic_only_probe.yaml
+
+parameters:
+  SEED:
+    value: 2026
+  EPOCHS:
+    value: 2
+  BATCH_SIZE:
+    value: 1
+  GRADIENT_ACCUMULATION_STEPS:
+    value: 4
+  DATASET_SAMPLING:
+    value:
+      SAMPLES_PER_EPOCH: 512
+  IMAGE_LOG_INTERVAL:
+    value: 64
+  MODEL:
+    value:
+      TOKEN_INPAINTER:
+        TOKEN_INPAINTER_LR: 1.0e-4

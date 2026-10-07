@@ -1,0 +1,15 @@
+BASE_CONFIG: train_mask_pilot.yaml
+parameters:
+  MODEL:
+    value:
+      DECODERS:
+        diffuse:
+          DECODER_LR: 0.0
+  EPOCHS:
+    value: 4
+  INPAINT_MASK_DILATION:
+    value: 15
+  DATASET_HIGHLIGHT_ENABLED:
+    value: False
+  NOTES:
+    value: "mask-pilot4-disabled-frozen-decoder-dilation15-seed20260925"

@@ -133,7 +133,8 @@ parameters:
         VAL_SCENES: ["val"]
         TARGET_SIZE: [896,896]
         RESIZE_MODE: "resize+crop"
-        SAMPLE_EVERY_N: 5
+        # Color JPEGs are already exported at stride 5 by scripts/export_scannet_rgb.py.
+        SAMPLE_EVERY_N: 1
         LOAD_RGB_ONLY: True
         FEW_IMAGES: False
       

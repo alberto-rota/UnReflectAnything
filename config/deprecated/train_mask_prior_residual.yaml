@@ -1,0 +1,8 @@
+BASE_CONFIG: train_mask_frozen_decoder.yaml
+parameters:
+  MODEL:
+    value:
+      TOKEN_INPAINTER:
+        PREDICT_PRIOR_RESIDUAL: True
+  NOTES:
+    value: "mask-pilot4-disabled-frozen-decoder-prior-residual-dilation15-seed20260925"

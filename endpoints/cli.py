@@ -599,15 +599,15 @@ Examples:
         "-t",
         "--threshold",
         type=float,
-        default=0.3,
-        help="Highlight mask threshold (default: 0.3)",
+        default=0.2,
+        help="Highlight mask threshold (default: 0.2)",
         metavar="FLOAT",
     )
     p_inf.add_argument(
         "--dilation",
         type=int,
-        default=40,
-        help="Highlight mask dilation in pixels (default: 40)",
+        default=3,
+        help="Highlight mask dilation in pixels (default: 3)",
         metavar="INT",
     )
     p_inf.add_argument(
@@ -618,8 +618,8 @@ Examples:
     p_inf.add_argument(
         "--composite",
         action="store_true",
-        help="Blend predicted diffuse with input RGB outside the highlight mask "
-        "(pixel-perfect identity in non-mask regions)",
+        help="Kept for compatibility. Feed-forward inference already preserves "
+        "source pixels outside the highlight hole.",
     )
     p_inf.add_argument(
         "--mode",

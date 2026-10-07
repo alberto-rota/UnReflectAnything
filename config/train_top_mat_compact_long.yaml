@@ -1,0 +1,14 @@
+# Longer controlled probe: 256 optimizer updates (2 x 512 microbatches / 4).
+# Exercises whether residual MAT improves beyond the 32-update quick probe.
+BASE_CONFIG: train_top_mat_compact_probe.yaml
+
+parameters:
+  NOTES:
+    value: "TOP+MAT compact residual/logit-BCE 256-update COCO probe"
+  DATASET_SAMPLING:
+    value:
+      SAMPLES_PER_EPOCH: 512
+  EPOCHS:
+    value: 2
+  IMAGE_LOG_INTERVAL:
+    value: 32

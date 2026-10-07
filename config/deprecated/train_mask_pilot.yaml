@@ -1,0 +1,56 @@
+BASE_CONFIG: train_rewrite.yaml
+REPLACE_PARAMETERS: [DATASETS, DATASET_SAMPLING]
+parameters:
+  DATASETS:
+    value:
+      COCO:
+        TRAIN_SCENES: [train2017]
+        VAL_SCENES: [val2017]
+        TARGET_SIZE: [896, 896]
+        RESIZE_MODE: resize+crop
+        SAMPLE_EVERY_N: 1000
+        LOAD_RGB_ONLY: True
+      ADE20K:
+        TRAIN_SCENES: [training]
+        VAL_SCENES: [validation]
+        TARGET_SIZE: [896, 896]
+        RESIZE_MODE: resize+crop
+        SAMPLE_EVERY_N: 200
+        LOAD_RGB_ONLY: True
+      DIV2K:
+        TRAIN_SCENES: [DIV2K_train_HR]
+        VAL_SCENES: [DIV2K_valid_HR]
+        TARGET_SIZE: [896, 896]
+        RESIZE_MODE: resize+crop
+        SAMPLE_EVERY_N: 20
+        LOAD_RGB_ONLY: True
+  DATASET_SAMPLING:
+    value:
+      MODE: balanced
+      SAMPLES_PER_EPOCH: 128
+      REPLACEMENT: True
+      WEIGHTS: {COCO: 2, ADE20K: 1, DIV2K: 1}
+  SEED:
+    value: 20260925
+  BATCH_SIZE:
+    value: 2
+  NUM_WORKERS:
+    value: 2
+  EPOCHS:
+    value: 1
+  WARMUP:
+    value: 4
+  SAVE_INTERVAL:
+    value: 1
+  IMAGE_LOG_INTERVAL:
+    value: 32
+  NO_WANDB:
+    value: True
+  MLCP_ENABLED:
+    value: True
+  MLCP_PROJECT:
+    value: UnReflectAnything
+  DATASET_HIGHLIGHT_ENABLED:
+    value: True
+  NOTES:
+    value: "mask pilot: 128 draws, one epoch, curated subset; enabled baseline"

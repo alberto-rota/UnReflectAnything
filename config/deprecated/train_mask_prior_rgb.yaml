@@ -1,0 +1,7 @@
+BASE_CONFIG: train_mask_prior_residual.yaml
+parameters:
+  MODEL:
+    value:
+      DETACH_INPAINTED_TOKENS_FOR_DECODER: False
+  NOTES:
+    value: "mask-pilot4-prior-residual-frozen-decoder-rgb-gradients-dilation15-seed20260925"

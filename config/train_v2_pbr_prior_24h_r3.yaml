@@ -1,0 +1,95 @@
+# Round 3 of the v2 24h runs: unmix-then-inpaint + real (dataset) highlights.
+#
+# Reviewed on round-2 W&B panels (revived-cloud-1212):
+#   1. Visible seams / texture change at the repair boundary, worst on smooth
+#      highlights with a long falloff. The hole is rgb_change > 0.2, so the
+#      sub-threshold falloff keeps its highlight and meets a decoder repair that
+#      is predicted at 448 px (bilinear to 896) and has no source texture.
+#      -> GGX highlights are added in LINEAR RGB before the sensor clips, so a
+#         new "radiance" decoder predicts that linear radiance and the model
+#         subtracts it: srgb(lin(x) - r). Exact, texture-preserving, everywhere
+#         the sensor did not clip. Only clipped / radiance-dominated pixels take
+#         the token-inpainted repair (+ full-res pixel refiner), through a
+#         feathered weight. The composite is graded on the whole region the
+#         highlight touched (falloff included), with a gradient term for texture.
+#   2. Only synthetic highlights were removed; the photo's own highlights stayed.
+#      -> the highlight detector reads the CLEAN image each step (its teacher
+#         tokens are already computed). Its detections leave every supervised
+#         loss (the photo is no diffuse target there) and compact, bright ones
+#         become repair holes graded only by a ring-relative brightness bound:
+#         the fill may not be brighter than its surroundings. White is never a
+#         target and the detector is never trained on its own labels.
+#   3. Processing stays 896x896.
+#
+# Warm start from round 2's best EMA; the radiance decoder is seeded from the
+# trained highlight decoder (1-channel output repeated to RGB).
+#
+# Launch after round 2 has finished (shared GB10, 40 GB GPU cap):
+#   setsid nohup scripts/launch_capped.sh tmp/v2_24h_r3/train.log \
+#     config/train_v2_pbr_prior_24h_r3.yaml > /dev/null 2>&1 < /dev/null &
+BASE_CONFIG: train_v2_pbr_prior_24h_r2.yaml
+
+parameters:
+  NOTES:
+    value: "v2 24h round 3: linear-radiance unmix + clipped-core inpaint with feathered weight + pixel refiner; region/gradient composite loss; detector-labelled dataset highlights as unsupervised holes with ring brightness bound"
+  INIT_WEIGHTS:
+    value: "$RESULTS_DIR/revived-cloud-1212/models/full_model_weights.pt"
+  INIT_WEIGHTS_COPY:
+    value: {"decoders.radiance.": "decoders.highlight."}
+
+  MODEL:
+    value:
+      DECODERS:
+        radiance:  # Same architecture as the highlight decoder, RGB linear radiance in [0, 1].
+          FEATURE_DIM: 1024
+          REASSEMBLE_OUT_CHANNELS: [96, 192, 384, 768]
+          REASSEMBLE_FACTORS: [4.0, 2.0, 1.0, 0.5]
+          FROM_PRETRAINED: "highlight_decoder.pt"
+          READOUT_TYPE: "ignore"
+          USE_BN: False
+          DROPOUT: 0.0
+          OUTPUT_IMAGE_SIZE: [896, 896]
+          OUTPUT_CHANNELS: 3
+          DECODER_LR: 5.0e-5
+          NUM_FUSION_BLOCKS_TRAINABLE: null
+          TRAIN_RGB_HEAD: null
+      UNMIX:
+        ENABLED: True
+        CLIP_RANGE: [0.94, 0.99]  # max-channel input -> inpaint weight ramp
+        MIN_RADIANCE: 0.05  # a white surface is only "lost" if light was added
+        DOMINANCE_RANGE: [0.85, 0.97]  # radiance share of the pixel -> inpaint ramp
+        GROW: 3
+        FEATHER: 6
+        REGION_THRESHOLD: 0.01  # graded region: any visible change (2.5/255) ...
+        REGION_DILATION: 9  # ... plus a margin for the seam
+      PIXEL_REFINER:
+        ENABLED: True
+        ARCHITECTURE: multiscale
+        CHANNELS: 48
+        DEPTH: 4
+        RESIDUAL_SCALE: 0.25
+        LR: 1.0e-4
+
+  WEIGHT_RADIANCE:
+    value: 2.0
+  WEIGHT_UNMIX:
+    value: 2.0
+  WEIGHT_DIFFUSE_REGION:
+    value: 1.0
+  WEIGHT_DIFFUSE_GRAD_REGION:
+    value: 1.0
+  WEIGHT_DIFFUSE_INHOLE:
+    value: 0.5  # The region term already covers the hole.
+
+  DATASET_HIGHLIGHT_PSEUDO:
+    value:
+      ENABLED: True
+      THRESHOLD: 0.3  # detector score that opens a repair hole ...
+      MIN_PEAK: 0.8  # ... on pixels this bright in the photo
+      LOW_THRESHOLD: 0.1  # any detection leaves supervision ...
+      EXCLUDE_DILATION: 25  # ... with the same margin as brightness exclusions
+      MAX_AREA: 0.08  # larger detections are objects/overexposure: excluded, not repaired
+  WEIGHT_DATASET_HOLE_BRIGHTNESS:
+    value: 1.0
+  DATASET_HOLE_MARGIN:
+    value: 0.05

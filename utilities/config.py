@@ -206,6 +206,13 @@ def create_model_from_config(
                 "from_pretrained": decoder_params.get("FROM_PRETRAINED", ""),
                 # Learning rate for this decoder - if 0, decoder will be frozen; otherwise sets its learning rate
                 "decoder_lr": decoder_params.get("DECODER_LR", None),
+                # Selective freezing (only used when decoder_lr != 0). These were
+                # previously dropped here, so a nonzero DECODER_LR always trained
+                # the whole decoder regardless of these settings.
+                "num_fusion_blocks_trainable": decoder_params.get(
+                    "NUM_FUSION_BLOCKS_TRAINABLE", None
+                ),
+                "train_rgb_head": decoder_params.get("TRAIN_RGB_HEAD", None),
             }
             decoders[decoder_name] = decoder_cfg
         decoder_kwargs = {"decoders": decoders}
@@ -302,6 +309,13 @@ def create_model_from_config(
                     "RETURN_SELECTED_LAYERS", [3, 6, 9, 12]
                 )
             ),
+            "hidden_dim": token_inpainter_config.get("HIDDEN_DIM", 256),
+            "window_sizes": token_inpainter_config.get(
+                "WINDOW_SIZES", [7, 14, 14, 14, 7]
+            ),
+            "gradient_checkpointing": token_inpainter_config.get(
+                "GRADIENT_CHECKPOINTING", True
+            ),
         }
         model_kwargs["token_inpainter_cfg"] = token_inpainter_cfg
         model_kwargs["detach_inpainted_tokens_for_decoder"] = model_config.get(
@@ -310,6 +324,7 @@ def create_model_from_config(
         pixel_refiner_config = model_config.get("PIXEL_REFINER", {})
         model_kwargs["pixel_refiner_cfg"] = {
             "enabled": bool(pixel_refiner_config.get("ENABLED", False)),
+            "architecture": pixel_refiner_config.get("ARCHITECTURE", "local"),
             "channels": pixel_refiner_config.get("CHANNELS", 48),
             "depth": pixel_refiner_config.get("DEPTH", 4),
             "residual_scale": pixel_refiner_config.get("RESIDUAL_SCALE", 0.25),
@@ -318,6 +333,21 @@ def create_model_from_config(
         # detect_sky_mask kwargs). Default off → unchanged behaviour.
         model_kwargs["suppress_sky"] = config.get("SKY_SUPPRESSION", False)
         model_kwargs["sky_cfg"] = config.get("SKY_PARAMS", None)
+        model_kwargs["inpaint_composite_feather"] = int(
+            config.get("INPAINT_COMPOSITE_FEATHER", 0) or 0
+        )
+        # Unmix-then-inpaint composite. Default off → unchanged behaviour.
+        unmix_config = model_config.get("UNMIX", {}) or {}
+        model_kwargs["unmix_cfg"] = {
+            "enabled": bool(unmix_config.get("ENABLED", False)),
+            "clip_range": tuple(unmix_config.get("CLIP_RANGE", (0.94, 0.99))),
+            "min_radiance": float(unmix_config.get("MIN_RADIANCE", 0.05)),
+            "dominance_range": tuple(
+                unmix_config.get("DOMINANCE_RANGE", (0.85, 0.97))
+            ),
+            "grow": int(unmix_config.get("GROW", 3)),
+            "feather": int(unmix_config.get("FEATHER", 6)),
+        }
 
     model = model_class(**model_kwargs).to(device)
     # torch.compile is incompatible with nn.DataParallel; skip when using DataParallel
@@ -434,6 +464,7 @@ def create_datasets_from_config(
         "POL_DIR_NAME": "pol_dir_name",
         "DIFFUSE_DIR_NAME": "diffuse_dir_name",
         "HIGHLIGHT_DIR_NAME": "highlight_dir_name",
+        "PAIRED_GT": "paired_gt",
     }
     _GENERIC_IDENTITY = {
         "root_dir": "$DATASET_DIR/PLACEHOLDER/",
@@ -444,6 +475,7 @@ def create_datasets_from_config(
         "pol_dir_name": "pol",
         "diffuse_dir_name": "diffuse",
         "highlight_dir_name": "highlight",
+        "paired_gt": False,
     }
 
     try:

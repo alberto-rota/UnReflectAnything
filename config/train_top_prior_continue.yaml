@@ -1,0 +1,10 @@
+# Continue deep-jazz-1206 for ten more epochs with the same recipe. Invoke
+# with --resume-run deep-jazz-1206 so optimizer, scheduler, and W&B state are
+# restored from checkpoint_epoch_10.pt.
+BASE_CONFIG: train_top_prior_overnight.yaml
+
+parameters:
+  NOTES:
+    value: "continued TOP-observed Prior 448px COCO, epochs 11-20; fixed 128-batch validation"
+  MLCP_ENABLED:
+    value: True

@@ -1,0 +1,20 @@
+# Matched 448px COCO probe: preserve partially observed DINO tokens and learn
+# a context-derived correction instead of replacing each hole with a random token.
+BASE_CONFIG: train_top_mat_probe.yaml
+
+parameters:
+  NOTES:
+    value: "TOP+MAT residual-token stable highlight-head probe 448px COCO"
+  MODEL:
+    value:
+      DECODERS:
+        highlight:
+          DECODER_LR: 5.0e-5
+          NUM_FUSION_BLOCKS_TRAINABLE: 0
+          TRAIN_RGB_HEAD: True
+      TOKEN_INPAINTER:
+        TOKEN_INPAINTER_CLASS: TokenInpainter_MATResidual
+  EMA_DECAY:
+    value: 0.0  # Probe trained head directly; EMA can be re-enabled for long runs.
+  HLREG_USE_LOGITS_BCE:
+    value: True  # Avoid zero sigmoid gradients if the pretrained head saturates.

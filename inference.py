@@ -17,7 +17,6 @@ from utilities.inference import _console
 from utilities.inference import UsageMonitor
 from utilities.inference import (
     save_diffuse_batch,
-    compute_highlight_mask,
     list_image_paths,
 )
 from utilities.model import load_pretrained
@@ -51,9 +50,8 @@ class InferenceOptions:
             images. All comparisons are case-insensitive.
         resize_output: If ``True``, resize output images to match the original
             input image dimensions. Defaults to ``True``.
-        brightness_threshold: Threshold value for computing highlight masks via
-            intensity thresholding. Pixels with brightness (average of R, G, B)
-            above this value are considered highlights. Defaults to ``0.7``.
+        brightness_threshold: Cutoff on the highlight head. Scores above this
+            open an inpaint hole. Defaults to ``0.2``.
         monitor_usage: If ``True``, track and report FLOPS and energy consumption
             metrics after inference completes. Defaults to ``False``.
         num_workers: Number of parallel workers for loading images. Defaults to ``4``.
@@ -63,7 +61,7 @@ class InferenceOptions:
     weights_path: Path
     input_dir: Path
     output_dir: Path
-    inpaint_mask_dilation: int = 11
+    inpaint_mask_dilation: int = 3
     run: Optional[str] = None
     runs_dir: Optional[Path] = None
     model_config_path: Optional[Path] = None
@@ -80,7 +78,7 @@ class InferenceOptions:
         ".webp",
     )
     resize_output: bool = True
-    brightness_threshold: float = 0.7
+    brightness_threshold: float = 0.2
     monitor_usage: bool = False
     num_workers: int = 4
     composite: bool = False
@@ -185,22 +183,20 @@ def run_inference(options: InferenceOptions) -> None:
                     task_id, description=f"Processing {batch_paths[0].name}"
                 )
 
-            inpaint_mask_override = compute_highlight_mask(
-                rgb_batch, threshold=options.brightness_threshold
-            )
             inpaint_mask_dilation = options.inpaint_mask_dilation
-            # Compute FLOPS on first batch if monitoring
             if monitor is not None and monitor.flops_per_image is None:
-                monitor.compute_flops(rgb_batch, inpaint_mask_override)
+                monitor.compute_flops(
+                    rgb_batch, inpaint_mask_dilation=inpaint_mask_dilation
+                )
 
-            # Time the forward pass
+            # The highlight head opens the hole. Do not substitute a brightness mask.
             forward_start = time.time()
             with torch.no_grad():
                 outputs = model(
                     {
                         "rgb": rgb_batch,
-                        # "inpaint_mask_override": inpaint_mask_override,
                         "inpaint_mask_dilation": inpaint_mask_dilation,
+                        "inpaint_mask_threshold": options.brightness_threshold,
                     }
                 )
             forward_time = time.time() - forward_start
@@ -212,22 +208,6 @@ def run_inference(options: InferenceOptions) -> None:
             diffuse = outputs.get("diffuse")
             if diffuse is None:
                 raise KeyError("Model output does not contain 'diffuse'")
-            if options.composite:
-                m = outputs.get("highlight_mask")
-                if m is not None:
-                    import torch.nn.functional as F
-
-                    m = F.avg_pool2d(m.float(), kernel_size=5, stride=1, padding=2)
-                    m = m.clamp(0.0, 1.0)
-                    if m.shape[-2:] != diffuse.shape[-2:]:
-                        m = F.interpolate(
-                            m,
-                            size=diffuse.shape[-2:],
-                            mode="bilinear",
-                            align_corners=False,
-                        )
-                    diffuse = diffuse * m + rgb_batch * (1.0 - m)
-                    diffuse = diffuse.clamp(0.0, 1.0)
             save_diffuse_batch(
                 diffuse,
                 batch_paths,

@@ -1,0 +1,29 @@
+# ~8-hour single-GPU run based on the stronger matched TOP-style Prior baseline.
+# 10 x 2048 microbatches, accumulate 4 -> 5120 optimizer updates. Checkpoint
+# every epoch; fixed first 128 validation batches for stable nightly monitoring.
+# Morning, evaluate the final (or latest epoch) checkpoint on the frozen photos:
+# TOP_MAT_EVAL_OUT=tmp/top_prior_overnight .venv/bin/python scripts/eval_top_mat_fixed.py \
+#   DATA/results/radiant-field-1204/models/full_model_weights.pt \
+#   DATA/results/<run-name>/models/checkpoint_epoch_10.pt
+BASE_CONFIG: ablate_top_prior.yaml
+
+parameters:
+  NOTES:
+    value: "overnight TOP-observed Prior 448px COCO, fixed 128-batch validation"
+  EPOCHS:
+    value: 10
+  DATASET_SAMPLING:
+    value:
+      SAMPLES_PER_EPOCH: 2048
+  MAX_VALIDATION_BATCHES:
+    value: 128
+  SAVE_INTERVAL:
+    value: 1
+  IMAGE_LOG_INTERVAL:
+    value: 128
+  LOG_INTERVAL:
+    value: 50
+  WANDB_LOG_INTERVAL:
+    value: 10
+  MODEL_WATCHER_FREQ_WANDB:
+    value: 500

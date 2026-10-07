@@ -1,0 +1,92 @@
+### Curated rewrite recipe. Inherits model/rendering defaults from train_v2.yaml.
+### Download data first with: python scripts/download_datasets.py --datasets all
+BASE_CONFIG: train_v2.yaml
+REPLACE_PARAMETERS:
+  - DATASETS
+  - DATASET_SAMPLING
+
+parameters:
+  MODEL:
+    value:
+      DECODERS:
+        diffuse:
+          # Fine-tune the RGB decoder so RGB-only losses below have a trainable path.
+          DECODER_LR: 1.0e-4
+          NUM_FUSION_BLOCKS_TRAINABLE: null
+          TRAIN_RGB_HEAD: True
+      PIXEL_REFINER:
+        ENABLED: True
+        CHANNELS: 48
+        DEPTH: 4
+        RESIDUAL_SCALE: 0.25
+        LR: 1.0e-4
+
+  # Fresh rewrite only. False preserves the released v1 checkpoint's inverted mask polarity.
+  INPAINT_FEED_RAW_MASK:
+    value: True
+  TRAIN_INPAINT_MASK_OVERRIDE:
+    value: True
+
+  DATASETS:
+    value:
+      COCO:
+        TRAIN_SCENES: [train2017]
+        VAL_SCENES: [val2017]
+        TARGET_SIZE: [896, 896]
+        RESIZE_MODE: resize+crop
+        SAMPLE_EVERY_N: 2
+        LOAD_RGB_ONLY: True
+      ADE20K:
+        TRAIN_SCENES: [training]
+        VAL_SCENES: [validation]
+        TARGET_SIZE: [896, 896]
+        RESIZE_MODE: resize+crop
+        SAMPLE_EVERY_N: 1
+        LOAD_RGB_ONLY: True
+      PLACES365:
+        TRAIN_SCENES: [train]
+        VAL_SCENES: [val]
+        TARGET_SIZE: [896, 896]
+        RESIZE_MODE: resize+crop
+        SAMPLE_EVERY_N: 1
+        LOAD_RGB_ONLY: True
+      DIV2K:
+        TRAIN_SCENES: [DIV2K_train_HR]
+        VAL_SCENES: [DIV2K_valid_HR]
+        TARGET_SIZE: [896, 896]
+        RESIZE_MODE: resize+crop
+        SAMPLE_EVERY_N: 1
+        LOAD_RGB_ONLY: True
+      SCANNET:
+        TRAIN_SCENES: [train]
+        VAL_SCENES: [val]
+        TARGET_SIZE: [896, 896]
+        RESIZE_MODE: resize+crop
+        SAMPLE_EVERY_N: 1
+        LOAD_RGB_ONLY: True
+
+  DATASET_SAMPLING:
+    value:
+      MODE: balanced
+      SAMPLES_PER_EPOCH: 30000
+      REPLACEMENT: True
+      WEIGHTS:
+        COCO: 3.0
+        PLACES365: 2.0
+        ADE20K: 1.5
+        DIV2K: 1.0
+        SCANNET: 1.0
+
+  # RGB decoder is trainable in this recipe, so these losses are active.
+  DIFFUSE_LOSS_WEIGHT:
+    value: 0.5
+  WEIGHT_SEAM:
+    value: 0.25
+  WEIGHT_DIFFUSE_HIGHLIGHT_PENALTY:
+    value: 0.05
+  WEIGHT_DIFFUSE_INHOLE:
+    value: 1.0
+  WEIGHT_DIFFUSE_GRAD_INHOLE:
+    value: 0.35
+  NOTES:
+    value: "rewrite: curated <=90 GB corpus, raw-hole token mask, conservative RGB fine-tuning"
