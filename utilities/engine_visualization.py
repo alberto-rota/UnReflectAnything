@@ -66,6 +66,9 @@ def prepare_decomposition_dicts_for_logging(
     # Shapes: [B, npatches, embed_dim]
     _, npatches, embed_dim = gt_decomposition["tokens_teacher"][-1].shape
     patch_resolution = int(math.sqrt(npatches))
+    # The training resolution, not the configured encoder size: they differ
+    # when a recipe trains below the encoder's IMAGE_SIZE.
+    image_size = int(pixel_supervision_mask.shape[-1])
     resize = (image_size, image_size)
     teacher_last = diffuse_teacher_tokens[-1]
     teacher_chw = (

@@ -23,6 +23,8 @@ parameters:
 
   MODEL:
     value:
+      RGB_ENCODER:
+        IMAGE_SIZE: 448  # recorded in checkpoints for inference; panels use it too
       DECODERS:
         highlight:
           OUTPUT_IMAGE_SIZE: [448, 448]
