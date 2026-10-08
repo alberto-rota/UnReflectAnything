@@ -1,0 +1,21 @@
+# JEPA context encoder (feat/jepa-latent-student): LoRA adapters on DINOv3 blocks
+# 0-11; their tokens feed the inpainter and diffuse readout, the highlight head
+# keeps the frozen tokens. Zero-init: identical to the warm start at step 0.
+# Paired with the context token loss, which is what trains the adapters
+# outside the hole (without it only in-hole gradients reach them).
+parameters:
+  NOTES:
+    value: "sweep v3 arm latent_student: LoRA context encoder + context token loss"
+  MODEL:
+    value:
+      LATENT_STUDENT:
+        ENABLED: True
+        RANK: 16
+        ALPHA: 16
+        DROPOUT: 0.0
+        TARGETS: [q_proj, k_proj, v_proj, o_proj, up_proj, down_proj]
+        BLOCKS: null
+        GRADIENT_CHECKPOINTING: True
+        LR: 1.0e-4
+  WEIGHT_TOKEN_CONTEXT:
+    value: 0.5

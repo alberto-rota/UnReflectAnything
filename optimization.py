@@ -158,16 +158,27 @@ class Adagrad(torch.optim.Adagrad):
 
 
 def get_norms(params):
-    grad_norm = 0.0
-    weight_norm = 0.0
+    """Global L2 norms of the gradients and weights of trainable parameters.
+
+    Batched (``torch._foreach_norm``) with one host sync per call: the former
+    per-tensor ``.item()`` calls stalled every step on a shared GPU.
+    """
+    import torch
+
+    grads, weights = [], []
     for p in params:
         if p.requires_grad and p.grad is not None:
-            param_norm = p.grad.data.norm(2)
-            grad_norm += param_norm.item() ** 2
-            param_norm = p.data.norm(2)
-            weight_norm += param_norm.item() ** 2
-    grad_norm = grad_norm ** (1.0 / 2)
-    weight_norm = weight_norm ** (1.0 / 2)
+            grads.append(p.grad.detach())
+            weights.append(p.detach())
+    if not grads:
+        return 0.0, 0.0
+    grad_norm = torch.linalg.vector_norm(
+        torch.stack([n.float() for n in torch._foreach_norm(grads)])
+    )
+    weight_norm = torch.linalg.vector_norm(
+        torch.stack([n.float() for n in torch._foreach_norm(weights)])
+    )
+    grad_norm, weight_norm = torch.stack([grad_norm, weight_norm]).tolist()
     return grad_norm, weight_norm
 
 

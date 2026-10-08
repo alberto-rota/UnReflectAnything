@@ -1,0 +1,121 @@
+# Sweep v3 base: the round-2 recipe (revived-cloud-1212) with EVERY feature added
+# since then explicitly OFF. Each sweep arm (config/sweep_v3/<EXPERIMENT>.yaml)
+# switches on exactly one feature on top of this file; sweep_agent.py merges them.
+#
+# Kept from round 2 (they fixed real artifacts): hole dilation + feathered
+# paste-back, trainable diffuse RGB head, fully trainable highlight decoder,
+# frozen strided validation, MoGe3 + GGX highlights. Warm start = round 2's
+# best EMA weights, so every arm starts from the same, already-good model.
+#
+# Screening at 448 px (4x fewer pixels than 896, ~4x faster per image) so one
+# arm is short and several fit on the shared GB10 at once. Every
+# pixel-sized knob is halved to keep the same geometry relative to the image
+# (5 -> 3, 4 -> 2, 25 -> 13). Winners are confirmed at 896.
+BASE_CONFIG: ../train_v2_pbr_prior_24h_r2.yaml
+
+parameters:
+  NOTES:
+    value: "sweep v3 base: round-2 recipe at 448, all new features off"
+  INIT_WEIGHTS:
+    value: "$RESULTS_DIR/revived-cloud-1212/models/full_model_weights.pt"
+  INIT_WEIGHTS_COPY:
+    value: {}
+
+  MODEL:
+    value:
+      DECODERS:
+        highlight:
+          OUTPUT_IMAGE_SIZE: [448, 448]
+        diffuse:
+          OUTPUT_IMAGE_SIZE: [448, 448]
+      TOKEN_INPAINTER:
+        USE_LAYER_EMBEDDING: False
+      UNMIX:
+        ENABLED: False
+      PIXEL_REFINER:
+        ENABLED: False
+      LATENT_STUDENT:
+        ENABLED: False
+
+  DATASETS:
+    value:
+      COCO: {TARGET_SIZE: [448, 448]}
+      ADE20K: {TARGET_SIZE: [448, 448]}
+      PLACES365: {TARGET_SIZE: [448, 448]}
+      DIV2K: {TARGET_SIZE: [448, 448]}
+      FLICKR2K: {TARGET_SIZE: [448, 448]}
+      IMAGEFOLDER: {TARGET_SIZE: [448, 448]}
+      HYPERSIM: {TARGET_SIZE: [448, 448]}
+      SCANNET: {TARGET_SIZE: [448, 448]}
+
+  ### Pixel-sized knobs at half resolution.
+  INPAINT_MASK_DILATION:
+    value: 3
+  INPAINT_COMPOSITE_FEATHER:
+    value: 2
+  DATASET_HIGHLIGHT_DILATION:
+    value: 13
+  HIGHLIGHT_BLOOM:
+    value: {SIGMA: 1.0, STRENGTH: 0.03}
+  VAL_HIGHLIGHT_BLOOM:
+    value: {SIGMA: 1.0, STRENGTH: 0.03}
+
+  ### MoGe-3 token budget is set by this level, not by the image size, so at 448
+  # px level 4 cost ~25% of a step. Level 0 halves it; median normal error vs
+  # level 4 is 3.3 deg, identical for every arm.
+  MOGE_RESOLUTION_LEVEL:
+    value: 0
+
+  ### Every post-round-2 feature OFF (code defaults are off too; explicit here).
+  DATASET_HIGHLIGHT_PSEUDO:
+    value: {ENABLED: False}
+  WEIGHT_RADIANCE:
+    value: 0.0
+  WEIGHT_UNMIX:
+    value: 0.0
+  WEIGHT_DIFFUSE_REGION:
+    value: 0.0
+  WEIGHT_DIFFUSE_GRAD_REGION:
+    value: 0.0
+  WEIGHT_DATASET_HOLE_BRIGHTNESS:
+    value: 0.0
+  WEIGHT_TOKEN_CONTEXT:
+    value: 0.0
+  TOKEN_NORMALIZE_LAYERS:
+    value: False
+  JEPA_BLOCK_MASKS:
+    value: {ENABLED: False}
+
+  ### Short schedule: 3 epochs x 1200 images, eval on the same 400 frozen val images.
+  EPOCHS:
+    value: 3
+  DATASET_SAMPLING:
+    value:
+      SAMPLES_PER_EPOCH: 1200
+  BATCH_SIZE:
+    value: 2  # half the memory of batch 4, so three arms fit side by side
+  GRADIENT_ACCUMULATION_STEPS:
+    value: 2  # effective batch 4, exactly as in round 2
+  NUM_WORKERS:
+    value: 3  # several runs share 20 CPU cores with other jobs (loader wait ~0)
+  ### Host-side cleanup: gc.collect took ~0.6 s per call every 5 batches.
+  AGGRESSIVE_MEMORY_CLEANUP:
+    value: False
+  MEMORY_CLEANUP_FREQUENCY:
+    value: 50
+  MAX_VALIDATION_BATCHES:
+    value: 200  # 400 frozen, strided validation images (same set as round 2)
+  MAX_TEST_BATCHES:
+    value: 200
+  IMAGE_LOG_INTERVAL:
+    value: 100
+  MAX_GPU_MEMORY_GB:
+    value: 12  # per run (unmix arm peaks at 10.0 GB at batch 2); launch_sweep.sh sets the same cap per agent
+
+  ### W&B destination (the sweep agent also sets these from the sweep's run).
+  WANDB_ENTITY:
+    value: "alberto-rota"
+  WANDB_PROJECT:
+    value: "UnReflectAnythingV2"
+  MLCP_PROJECT:
+    value: "UnReflectAnythingV2-sweep-v3"  # local mlcp tracking (`mlcp ls --project ...`, mlcp MCP compare_runs)

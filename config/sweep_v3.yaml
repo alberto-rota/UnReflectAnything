@@ -1,0 +1,37 @@
+### WANDB SWEEP v3: one feature at a time on the round-2 recipe ###
+# Every arm = config/sweep_v3/base.yaml (round-2 recipe at 448 px, warm start
+# from round 2's best EMA, 4 epochs x 1600 images, all new features off) plus
+# config/sweep_v3/<EXPERIMENT>.yaml, which switches on exactly one feature.
+# sweep_agent.py does the merge and names/tags the run after the arm.
+#
+#   baseline         control: same recipe and budget, nothing new
+#   unmix            radiance decoder + unmix-then-inpaint + pixel refiner + region/grad losses
+#   dataset_pseudo   detector-labelled real highlights: unsupervised holes + ring brightness bound
+#   latent_student   LoRA context encoder (JEPA) + context token loss (the loss only trains the student)
+#   token_normalize  per-layer normalised token L1
+#   layer_embedding  zero-init per-DINO-layer embedding in the Prior inpainter
+# Not an arm: JEPA_BLOCK_MASKS (refused for the hole-observing Prior inpainter
+# this recipe warm-starts; would need INPAINT_FEED_RAW_MASK too, i.e. two changes).
+#
+# Ranking metric: in-region PSNR, i.e. every pixel the synthetic highlight
+# visibly changed (> 0.01), dilated, on the frozen 400-image val set. It scores
+# the faint falloff and the seam, which the old in-hole metric cannot see.
+# Also compare SSIM/diffuse_region, GradL1/diffuse_region (texture, lower is
+# better), PSNR/diffuse_inmask and the logged panels.
+#
+# Launch (entity/project chosen at launch time):
+#   scripts/launch_sweep.sh alberto-rota UnReflectAnythingV2 <n_parallel_agents>
+program: sweep_agent.py
+command:
+  - .venv/bin/python
+  - -u
+  - ${program}
+method: grid
+metric:
+  goal: maximize
+  name: Validation/epoch/PSNR/diffuse_region
+parameters:
+  CONFIG_FILE:
+    value: config/sweep_v3/base.yaml
+  EXPERIMENT:
+    values: [baseline, unmix, dataset_pseudo, latent_student, token_normalize, layer_embedding]

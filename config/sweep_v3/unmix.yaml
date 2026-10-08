@@ -1,0 +1,51 @@
+# Denoise + inpaint split (round 3, this branch): a radiance decoder predicts the
+# linear specular radiance; srgb(lin(x) - r) removes faint highlights with the
+# source texture intact; only clipped / radiance-dominated pixels take the token
+# repair (+ full-res pixel refiner). Region + gradient losses grade the falloff.
+parameters:
+  NOTES:
+    value: "sweep v3 arm unmix: radiance decoder + unmix-then-inpaint + pixel refiner + region/grad losses"
+  INIT_WEIGHTS_COPY:
+    value: {"decoders.radiance.": "decoders.highlight."}
+  MODEL:
+    value:
+      DECODERS:
+        radiance:
+          FEATURE_DIM: 1024
+          REASSEMBLE_OUT_CHANNELS: [96, 192, 384, 768]
+          REASSEMBLE_FACTORS: [4.0, 2.0, 1.0, 0.5]
+          FROM_PRETRAINED: "highlight_decoder.pt"
+          READOUT_TYPE: "ignore"
+          USE_BN: False
+          DROPOUT: 0.0
+          OUTPUT_IMAGE_SIZE: [448, 448]
+          OUTPUT_CHANNELS: 3
+          DECODER_LR: 5.0e-5
+          NUM_FUSION_BLOCKS_TRAINABLE: null
+          TRAIN_RGB_HEAD: null
+      UNMIX:
+        ENABLED: True
+        CLIP_RANGE: [0.94, 0.99]
+        MIN_RADIANCE: 0.05
+        DOMINANCE_RANGE: [0.85, 0.97]
+        GROW: 2
+        FEATHER: 3
+        REGION_THRESHOLD: 0.01
+        REGION_DILATION: 5
+      PIXEL_REFINER:
+        ENABLED: True
+        ARCHITECTURE: multiscale
+        CHANNELS: 48
+        DEPTH: 4
+        RESIDUAL_SCALE: 0.25
+        LR: 1.0e-4
+  WEIGHT_RADIANCE:
+    value: 2.0
+  WEIGHT_UNMIX:
+    value: 2.0
+  WEIGHT_DIFFUSE_REGION:
+    value: 1.0
+  WEIGHT_DIFFUSE_GRAD_REGION:
+    value: 1.0
+  WEIGHT_DIFFUSE_INHOLE:
+    value: 0.5

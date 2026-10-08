@@ -8,6 +8,7 @@ from typing import Any, Callable, Dict, Optional
 
 import pandas as pd
 import torch
+import torch.nn.functional as F
 import torchvision.transforms as transforms
 import wandb
 
@@ -122,6 +123,31 @@ def compute_eval_metrics(
                 out["MSE/diffuse_inmask"] = float(
                     mse_metric(pdiff, gt, mask=scored_im, reduction="mean").item()
                 )
+            # REGION metrics: every pixel the highlight visibly changed (> 0.01),
+            # dilated 9 px, so the sub-threshold falloff and the seam around the
+            # hole are graded too. The region comes from the GT pair only, so it
+            # is the same for every recipe.
+            if "rgb_highlighted" in gt_decomposition:
+                change = (
+                    (gt_decomposition["rgb_highlighted"].detach() - gt)
+                    .abs()
+                    .amax(1, keepdim=True)
+                )
+                region = F.max_pool2d((change > 0.01).float(), 9, 1, 4)
+                if eval_mask is not None:
+                    region = region * eval_mask.detach().float()
+                if region.sum() > 0:
+                    out["PSNR/diffuse_region"] = float(
+                        psnr_metric(pdiff, gt, mask=region, reduction="mean").item()
+                    )
+                    out["SSIM/diffuse_region"] = float(
+                        ssim_metric(pdiff, gt, mask=region, reduction="mean").item()
+                    )
+                    # Texture fidelity: L1 between image gradients in the region.
+                    out["GradL1/diffuse_region"] = float(
+                        _masked_gradient_l1(pdiff, gt, region).item()
+                    )
+            if pixel_inpaint_mask is not None:
                 if "rgb_highlighted" in gt_decomposition:
                     # Fraction of luminance removed inside the mask (input -> diffuse).
                     # Higher = stronger highlight removal. No clean GT required.
@@ -151,6 +177,30 @@ def compute_eval_metrics(
     except Exception:
         pass
     return out
+
+
+def _masked_gradient_l1(
+    pred: torch.Tensor, gt: torch.Tensor, mask: torch.Tensor
+) -> torch.Tensor:
+    """Mean |grad(pred) - grad(gt)| over pixel pairs inside ``mask``.
+
+    Args:
+        pred, gt: [B, C, H, W] images.
+        mask: [B, 1, H, W] float mask.
+
+    Returns:
+        Scalar; lower = texture closer to the target.
+    """
+    total = pred.new_zeros(())
+    count = pred.new_zeros(())
+    for dim in (-1, -2):
+        n = pred.shape[dim] - 1
+        dp = pred.narrow(dim, 1, n) - pred.narrow(dim, 0, n)
+        dg = gt.narrow(dim, 1, n) - gt.narrow(dim, 0, n)
+        m = mask.narrow(dim, 1, n) * mask.narrow(dim, 0, n)
+        total = total + ((dp - dg).abs() * m).sum()
+        count = count + m.sum() * pred.shape[1]
+    return total / count.clamp_min(1.0)
 
 
 def to_cpu_image(tensor: Optional[torch.Tensor], batch_idx: int = 0):

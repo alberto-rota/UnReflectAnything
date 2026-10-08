@@ -1,0 +1,11 @@
+# Per-layer normalised token L1 (feat/jepa-latent-student): each DINO layer's
+# token loss is divided by the teacher's mean |token|, so deep layers with large
+# activations stop dominating the in-hole token objective.
+# (The context token loss is not an arm of its own: outside the hole the
+# completed tokens are the frozen encoder's, so it only trains the LoRA student
+# and is tested together with it in latent_student.yaml.)
+parameters:
+  NOTES:
+    value: "sweep v3 arm token_normalize: per-layer normalised token loss"
+  TOKEN_NORMALIZE_LAYERS:
+    value: True

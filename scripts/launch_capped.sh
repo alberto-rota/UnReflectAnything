@@ -2,6 +2,7 @@
 # Launch a training run with hard memory limits for a shared unified-memory GPU (GB10).
 #
 #   scripts/launch_capped.sh <log_file> <config.yaml> [extra train.py args...]
+#   scripts/launch_capped.sh <log_file> -- <command...>   (any command, e.g. a wandb agent)
 #
 # Limits (override with env vars):
 #   URA_MAX_GPU_MEMORY_GB  (default 40)  CUDA caching-allocator cap, enforced in-process (main.py).
@@ -20,7 +21,12 @@ export URA_MAX_GPU_MEMORY_GB="${URA_MAX_GPU_MEMORY_GB:-40}"
 HOST_MAX="${URA_HOST_MEMORY_MAX:-20G}"
 MIN_AVAIL_GB="${URA_MIN_AVAILABLE_GB:-25}"
 PY="${URA_PYTHON:-.venv/bin/python}"
-UNIT="ura-train-$(date +%Y%m%d-%H%M%S)"
+UNIT="${URA_UNIT:-ura-train-$(date +%Y%m%d-%H%M%S)}"
+if [ "$CONFIG" = "--" ]; then
+  CMD=("$@")
+else
+  CMD=("$PY" -u train.py "$CONFIG" --single "$@")
+fi
 mkdir -p "$(dirname "$LOG")"
 
 echo "[launch] unit=$UNIT gpu_cap=${URA_MAX_GPU_MEMORY_GB}GB host_max=$HOST_MAX min_avail=${MIN_AVAIL_GB}GB" | tee -a "$LOG"
@@ -28,7 +34,7 @@ echo "[launch] unit=$UNIT gpu_cap=${URA_MAX_GPU_MEMORY_GB}GB host_max=$HOST_MAX 
 systemd-run --user --scope --quiet --unit="$UNIT" \
     -p MemoryMax="$HOST_MAX" -p MemorySwapMax=0 \
     /usr/bin/bash -c 'echo 1000 > /proc/self/oom_score_adj; exec "$@"' _ \
-    "$PY" -u train.py "$CONFIG" --single "$@" >> "$LOG" 2>&1 < /dev/null &
+    "${CMD[@]}" >> "$LOG" 2>&1 < /dev/null &
 SCOPE_PID=$!
 
 # Watchdog: poll system MemAvailable; stop the whole scope before the box runs dry.

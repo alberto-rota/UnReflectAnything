@@ -1,0 +1,8 @@
+# Prior inpainter per-DINO-layer embedding (zero-init, exact warm start).
+parameters:
+  NOTES:
+    value: "sweep v3 arm layer_embedding: zero-init per-layer embedding in the Prior inpainter"
+  MODEL:
+    value:
+      TOKEN_INPAINTER:
+        USE_LAYER_EMBEDDING: True

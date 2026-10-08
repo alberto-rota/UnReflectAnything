@@ -1,0 +1,18 @@
+# Real (dataset) highlights (round 3, this branch): the highlight detector reads
+# the clean photo; detections leave every supervised loss, and compact bright
+# ones become repair holes bounded only by their ring's brightness (never "white").
+parameters:
+  NOTES:
+    value: "sweep v3 arm dataset_pseudo: detector-labelled real highlights as unsupervised holes + ring brightness hinge"
+  DATASET_HIGHLIGHT_PSEUDO:
+    value:
+      ENABLED: True
+      THRESHOLD: 0.3
+      MIN_PEAK: 0.8
+      LOW_THRESHOLD: 0.1
+      EXCLUDE_DILATION: 13
+      MAX_AREA: 0.08
+  WEIGHT_DATASET_HOLE_BRIGHTNESS:
+    value: 1.0
+  DATASET_HOLE_MARGIN:
+    value: 0.05

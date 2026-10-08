@@ -1,0 +1,20 @@
+{
+  "mcpServers": {
+    "ground-control": {
+      "type": "stdio",
+      "command": "gc",
+      "args": [
+        "mcp"
+      ],
+      "env": {}
+    },
+    "mlcp": {
+      "type": "stdio",
+      "command": "mlcp",
+      "args": [
+        "serve"
+      ],
+      "env": {}
+    }
+  }
+}

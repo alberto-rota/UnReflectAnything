@@ -1,0 +1,4 @@
+# Control arm: base.yaml unchanged (round-2 recipe, continued for the same budget).
+parameters:
+  NOTES:
+    value: "sweep v3 arm baseline: round-2 recipe, all new features off"
