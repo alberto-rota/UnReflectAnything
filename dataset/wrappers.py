@@ -21,6 +21,7 @@ _IDENTITY_KEY_MAP = {
     "DIFFUSE_DIR_NAME": "diffuse_dir_name",
     "LOAD_HIGHLIGHT": "load_highlight",
     "PAIRED_GT": "paired_gt",
+    "SURGICAL": "surgical",
 }
 _GENERIC = {
     "root_dir": "$DATASET_DIR/PLACEHOLDER/",
@@ -32,6 +33,7 @@ _GENERIC = {
     "diffuse_dir_name": "diffuse",
     "load_highlight": False,
     "paired_gt": False,
+    "surgical": False,
 }
 
 
@@ -78,20 +80,26 @@ DATASET_DEFAULTS: Dict[str, Dict[str, Any]] = {
         "POL_EXT": ".png",
         "POLARIZATION_FORMAT": "single_file_topdown",
     },
+    # SURGICAL: endoscopic frames. The ggx_material renderer gives these rows
+    # one headlight at the scope tip and wet-tissue materials
+    # (utilities/surgical_highlights.py); exposed per sample as 'surgical'.
     "SCARED": {
         "ROOT_DIR": "$DATASET_DIR/SCARED/",
         "RGB_EXT": ".png",
         "POL_EXT": ".png",
+        "SURGICAL": True,
     },
     "STEREOMIS_TRACKING": {
         "ROOT_DIR": "$DATASET_DIR/StereoMIS_Tracking/",
         "RGB_DIR_NAME": "video_frames",
         "RGB_EXT": ".png",
+        "SURGICAL": True,
     },
     "CHOLEC80": {
         "ROOT_DIR": "$DATASET_DIR/CHOLEC80/videos/",
         "RGB_DIR_NAME": "frames",
         "RGB_EXT": ".png",
+        "SURGICAL": True,
     },
     "PSD": {
         "ROOT_DIR": "$DATASET_DIR/PSD_Dataset/",
@@ -113,6 +121,7 @@ DATASET_DEFAULTS: Dict[str, Dict[str, Any]] = {
         "ROOT_DIR": "$DATASET_DIR/ENDOSYNTH/",
         "RGB_DIR_NAME": "rgb",
         "RGB_EXT": ".png",
+        "SURGICAL": True,
     },
     "SHIQ": {
         "ROOT_DIR": "$DATASET_DIR/SHIQ/",
@@ -154,20 +163,36 @@ DATASET_DEFAULTS: Dict[str, Dict[str, Any]] = {
     },
     # Endoscopy (laparoscopic / colonoscopy) frames: one domain among many, kept
     # because specular highlights there are the largest and most frequent.
-    "HAMLYN": {
+    # Layouts written by scripts/download_surgical_datasets.py.
+    "HAMLYN": {  # rectified<NN>/image01/*.jpg (in vivo laparoscopy)
         "ROOT_DIR": "$DATASET_DIR/HAMLYN/",
         "RGB_DIR_NAME": "image01",  # rectified left frames, one folder per sequence
         "RGB_EXT": ".jpg",
+        "SURGICAL": True,
     },
-    "CHOLECSEG8K": {
+    "CHOLECSEG8K": {  # video<NN>/rgb/*.png (Cholec80 videos 01-55, cholecystectomy)
         "ROOT_DIR": "$DATASET_DIR/CHOLECSEG8K/",
         "RGB_DIR_NAME": "rgb",
         "RGB_EXT": ".png",
+        "SURGICAL": True,
     },
-    "C3VD": {
+    "C3VD": {  # <segment>/color/*.png (colonoscope in silicone phantoms)
         "ROOT_DIR": "$DATASET_DIR/C3VD/",
         "RGB_DIR_NAME": "color",
         "RGB_EXT": ".png",
+        "SURGICAL": True,
+    },
+    "ENDOVIS18": {  # {train,test}_seq_<N>/rgb/*.png (robotic porcine nephrectomy)
+        "ROOT_DIR": "$DATASET_DIR/ENDOVIS18/",
+        "RGB_DIR_NAME": "rgb",
+        "RGB_EXT": ".png",
+        "SURGICAL": True,
+    },
+    "HYPERKVASIR": {  # {train,valid,test}/rgb/<class>__*.jpg (upper/lower GI endoscopy)
+        "ROOT_DIR": "$DATASET_DIR/HYPERKVASIR/",
+        "RGB_DIR_NAME": "rgb",
+        "RGB_EXT": ".jpg",
+        "SURGICAL": True,
     },
     # Photorealistic synthetic indoor scenes with a real highlight-free pair.
     # scripts/export_hypersim_pairs.py writes <split>/rgb/*.png (full render)
@@ -185,6 +210,7 @@ DATASET_DEFAULTS: Dict[str, Dict[str, Any]] = {
         "ROOT_DIR": "$DATASET_DIR/KVASIRSEG/",
         "RGB_DIR_NAME": ".",
         "RGB_EXT": ".jpg",
+        "SURGICAL": True,
     },
     # Generic image folder: point ROOT_DIR at any directory. Scenes are its
     # sub-directories (images directly inside them, RGB_DIR_NAME "."), or the
@@ -231,6 +257,8 @@ FLICKR2K_Dataset = _make_wrapper("FLICKR2K")
 HAMLYN_Dataset = _make_wrapper("HAMLYN")
 CHOLECSEG8K_Dataset = _make_wrapper("CHOLECSEG8K")
 C3VD_Dataset = _make_wrapper("C3VD")
+ENDOVIS18_Dataset = _make_wrapper("ENDOVIS18")
+HYPERKVASIR_Dataset = _make_wrapper("HYPERKVASIR")
 HYPERSIM_Dataset = _make_wrapper("HYPERSIM")
 
 KVASIRSEG_Dataset = _make_wrapper("KVASIRSEG")

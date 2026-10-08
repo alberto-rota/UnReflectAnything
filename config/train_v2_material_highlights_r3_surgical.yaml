@@ -1,0 +1,101 @@
+# Round 3 material-aware highlights + surgical / endoscopic training data.
+#
+# Five public endoscopic sets join the in-the-wild corpus (download and lay out
+# with scripts/download_surgical_datasets.py). They are flagged SURGICAL in
+# dataset/wrappers.py, so the ggx_material renderer gives their rows the
+# endoscopic scene model (utilities/surgical_highlights.py):
+#   - one small spherical light at the scope tip, a few mm from the lens,
+#     white balanced, or the frame's own clipped-highlight colour (no aiming,
+#     inverse-square falloff);
+#   - everything inside the field of view is wet tissue (water/mucus film,
+#     F0 0.02-0.035, sharp lobes); confident grey "metal" is instrument steel,
+#     confident fabric/paper is gauze (matte); the black scope border and
+#     on-screen overlays never shine;
+#   - tissue shape from shading: with the light at the lens the frame's own
+#     shading (red channel) says where tissue faces the scope, so highlights
+#     sit on fat lobules, organ domes and fold crests; MoGe geometry is kept
+#     for instruments and occlusion edges; no shape (and no highlight) is read
+#     from saturated pale tissue or across albedo (chromaticity) edges;
+#   - highlights are as bright as the scope light reaching the tissue (dark
+#     lumens stay dark); a large facing region keeps clipped cores rather than
+#     turning into a faint wash; blurred like the rest of the frame.
+# Checked against the highlights already present in real frames (same
+# detector, held-out frames): area, speck count, speck size, elongation and
+# position on the shading all within the range of the five real sets.
+#
+# Not used for training: SCARED, StereoMIS and Cholec80 videos 70-80 are the
+# benchmark's surgical test data (CholecSeg8k only covers Cholec80 videos 01-55).
+BASE_CONFIG: train_v2_material_highlights_r3.yaml
+
+parameters:
+  NOTES:
+    value: "Round 3 + material-aware GGX highlights + surgical data (headlight + wet-tissue scene model)"
+  DATASETS:  # merged into the base corpus
+    value:
+      CHOLECSEG8K:  # laparoscopic cholecystectomy, 17 videos
+        VAL_SCENES: [video52, video55]
+        TARGET_SIZE: [896, 896]
+        RESIZE_MODE: "resize+crop"
+        SAMPLE_EVERY_N: 2  # 80-frame clips at 25 fps
+        LOAD_RGB_ONLY: True
+        MAX_HIGHLIGHT_COVERAGE: 0.08  # frames blown out by the scope light carry little supervision
+      HAMLYN:  # in vivo laparoscopy / endoscopy, 22 rectified sequences
+        VAL_SCENES: [rectified24, rectified25]
+        TARGET_SIZE: [896, 896]
+        RESIZE_MODE: "resize+crop"
+        SAMPLE_EVERY_N: 10  # 92k video frames, highly redundant
+        LOAD_RGB_ONLY: True
+        MAX_HIGHLIGHT_COVERAGE: 0.08
+      ENDOVIS18:  # robotic (da Vinci) porcine nephrectomy
+        TRAIN_SCENES: [train_seq]
+        VAL_SCENES: [test_seq]
+        TARGET_SIZE: [896, 896]
+        RESIZE_MODE: "resize+crop"
+        SAMPLE_EVERY_N: 1
+        LOAD_RGB_ONLY: True
+        MAX_HIGHLIGHT_COVERAGE: 0.08
+      HYPERKVASIR:  # upper / lower GI endoscopy, 23 finding classes
+        TRAIN_SCENES: [train]
+        VAL_SCENES: [valid]
+        TARGET_SIZE: [896, 896]
+        RESIZE_MODE: "resize+crop"
+        SAMPLE_EVERY_N: 1
+        LOAD_RGB_ONLY: True
+        MAX_HIGHLIGHT_COVERAGE: 0.08
+      C3VD:  # colonoscope in silicone colon phantoms (every 4th frame downloaded)
+        VAL_SCENES: [trans_t4, desc_t4]
+        TARGET_SIZE: [896, 896]
+        RESIZE_MODE: "resize+crop"
+        SAMPLE_EVERY_N: 1
+        LOAD_RGB_ONLY: True
+        MAX_HIGHLIGHT_COVERAGE: 0.08
+  DATASET_SAMPLING:
+    value:
+      WEIGHTS:  # merged: surgical ~23% of the epoch mass (base corpus totals 12)
+        CHOLECSEG8K: 1.0
+        HAMLYN: 0.75
+        HYPERKVASIR: 0.75
+        ENDOVIS18: 0.5
+        C3VD: 0.5
+  PBR_SURGICAL:  # every key optional; defaults in utilities/surgical_highlights.py (SURGICAL_DEFAULT_OPTIONS)
+    value:
+      LIGHT_OFFSET: [0.0, 0.15]  # source offset from the lens, fraction of mean depth
+      LIGHT_ANGULAR_RADIUS: [0.01, 0.06]  # fibre exit seen from the tissue (rad)
+      EXPOSURE: [2.0, 30.0]  # peak added linear radiance at full scope irradiance: clipped cores, short tails
+      MAX_VISIBLE_AREA: [0.005, 0.08]
+      TISSUE_ROUGHNESS: [0.04, 0.15]  # wet film, per image
+      WET_COVERAGE: [0.55, 1.0]  # tissue under a glossy film (rest: drier patches)
+      SHADE_SIGMA: [1.0, 2.5]  # shape from shading: finer .. broader bulges (px at 448)
+      SHADE_GAIN: [1.0, 3.0]  # steeper .. flatter tissue
+      RIDGE_LENGTH: [1.5, 5.0]  # shading smoothed along ridges: elongated crest highlights (px at 448)
+      GLINT_PROB: 0.4  # fine-texture glints (liver capsule, mucosa)
+      COLOR_TEMPERATURE: [5500.0, 7500.0]  # white-balanced xenon / LED (when the frame has no clipped highlight to copy)
+  VAL_PBR_SURGICAL:  # frozen eval: fewer extremes (draws are also seeded per batch)
+    value:
+      EXPOSURE: 8.0
+      MAX_VISIBLE_AREA: 0.02
+      SHADE_SIGMA: 1.5
+      SHADE_GAIN: 1.8
+      RIDGE_LENGTH: 3.0
+      BLOOM_SIGMA: 3.0
+      BLOOM_STRENGTH: 0.02

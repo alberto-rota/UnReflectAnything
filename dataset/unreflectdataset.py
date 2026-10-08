@@ -91,6 +91,10 @@ class UnReflectAnything_Dataset(Dataset):
         # (Hypersim). The engine then supervises the real pair instead of
         # rendering synthetic highlights. Exposed per sample as 'paired_gt'.
         paired_gt: bool = False,
+        # Endoscopic frames: the ggx_material renderer gives these rows a
+        # headlight at the scope tip and wet-tissue materials. Exposed per
+        # sample as 'surgical'.
+        surgical: bool = False,
         # Deprecated parameters (for backward compatibility)
         # Highlight detection (optional)
         highlight_enable: bool = False,
@@ -119,6 +123,7 @@ class UnReflectAnything_Dataset(Dataset):
         self.return_metadata = return_metadata
         self.load_highlight = load_highlight
         self.paired_gt = bool(paired_gt)
+        self.surgical = bool(surgical)
         self.rgb_dir_name = rgb_dir_name
         self.pol_dir_name = pol_dir_name
         self.diffuse_dir_name = diffuse_dir_name
@@ -1080,6 +1085,7 @@ class UnReflectAnything_Dataset(Dataset):
             - Image data: 'raw', 'specular', 'diffuse' (with backward-compatible alias 'rgb' == 'raw')
             - Optional 'highlight': [1, H, W] grayscale tensor (if load_highlight=True and highlight file exists)
             - 'paired_gt': bool scalar, True when 'diffuse' is a real highlight-free target
+            - 'surgical': bool scalar, True for endoscopic datasets (SURGICAL in dataset/wrappers.py)
             - Camera data: 'intrinsics' [3, 3]
             - File paths: 'filepaths' dict with keys 'raw_path', 'pol_path', 'diffuse_path', 'intrinsics_path' (if return_metadata=True)
             All image tensors have shape [C, H, W] where H, W match target_size if specified
@@ -1257,6 +1263,7 @@ class UnReflectAnything_Dataset(Dataset):
             sample = self.transform(sample)
         # Every dataset sets the key so mixed batches collate.
         sample["paired_gt"] = torch.tensor(self.paired_gt and diffuse_path is not None)
+        sample["surgical"] = torch.tensor(self.surgical)
 
         # Add file paths if requested
         if self.return_metadata:

@@ -87,14 +87,22 @@ def render_specular(
     intensity=1.0,
     material_variation=0.2,
     shadow_steps=0,
+    spec_weight=None,
+    specular_color=None,
+    max_normal_variance=0.25,
 ):
     """Return linear specular radiance and summed Stokes, without peak normalization.
 
     Light coordinates/radius are relative to each image's mean valid depth.
-    lights is [(position[B,3], weight[B], linear_color[B,3]), ...]. Intensity
+    lights is [(position[B,3], weight[B], linear_color[B,3][, radius[B][, tube]]), ...]
+    with tube = (axis[B,3], length[B]) or None for an elongated source. Intensity
     is radiant intensity in these scene-normalized units, not alpha opacity.
     Roughness is perceptual GGX roughness (alpha = roughness squared).
     Finite source size is a variance-broadening approximation, not area quadrature.
+    Roughness and f0 may be per-pixel maps [B,1,H,W]. spec_weight [B,1,H,W]
+    masks surfaces that cannot be glossy; specular_color [B,3,H,W] tints
+    metallic reflections. max_normal_variance caps the specular-antialiasing
+    widening; at creases the default 0.25 turns lobe tails into bright lines.
     """
     b, _, h, w = points.shape
     valid = (
@@ -112,7 +120,7 @@ def render_specular(
     view = F.normalize(-p, dim=1, eps=1e-6)
     nv = (n * view).sum(1, keepdim=True).clamp(0, 1)
     r = sample_parameter(roughness, b, p.device).clamp(0.045, 1)
-    radius = sample_parameter(light_radius, b, p.device).clamp_min(0)
+    radius_all = sample_parameter(light_radius, b, p.device).clamp_min(0)
     power = sample_parameter(intensity, b, p.device)
     if power.ndim == 1:
         power = power[:, None, None, None]
@@ -127,12 +135,15 @@ def render_specular(
         r = (r * (1 + float(material_variation) * (2 * noise - 1))).clamp(0.045, 1)
     # Normal variance reduces subpixel sparkling (specular antialiasing).
     mean_n = F.avg_pool2d(F.pad(n, (1, 1, 1, 1), mode="replicate"), 3, stride=1)
-    variance = (1 - mean_n.square().sum(1, keepdim=True)).clamp(0, 0.25)
+    variance = (1 - mean_n.square().sum(1, keepdim=True)).clamp(0, max_normal_variance)
     alpha2 = r.pow(4) + variance
     radiance = torch.zeros_like(p)
     stokes = torch.zeros_like(p)
     first_dir = None
-    for position, weight, color in lights:
+    for entry in lights:
+        position, weight, color = entry[:3]
+        # Optional 4th element: this light's own source radius [B].
+        radius = entry[3].float().view(b, 1, 1, 1) if len(entry) > 3 else radius_all
         light = position.float().view(b, 3, 1, 1)
         delta = light - p
         distance2 = delta.square().sum(1, keepdim=True).clamp_min(1e-6)
@@ -144,10 +155,28 @@ def render_specular(
         nh = (n * half).sum(1, keepdim=True).clamp(0, 1)
         vh = (view * half).sum(1, keepdim=True).clamp(0, 1)
         filtered = (alpha2 + radius.square() / distance2).clamp(1e-6, 1)
-        # GGX NDF and height-correlated Smith visibility (G / (4 N.L N.V)).
-        distribution = filtered / (
-            math.pi * (nh.square() * (filtered - 1) + 1).square().clamp_min(1e-10)
-        )
+        tube = entry[4] if len(entry) > 4 else None
+        if tube is None:
+            # GGX NDF and height-correlated Smith visibility (G / (4 N.L N.V)).
+            distribution = filtered / (
+                math.pi * (nh.square() * (filtered - 1) + 1).square().clamp_min(1e-10)
+            )
+        else:
+            # Tube/strip source (axis [B,3], length [B]): its angular extent
+            # widens the lobe along the axis projected into the tangent plane
+            # (anisotropic GGX), giving the elongated highlight of a light strip.
+            axis, length = tube
+            axis = axis.float().view(b, 3, 1, 1)
+            tangent = F.normalize(axis - (axis * n).sum(1, keepdim=True) * n, dim=1, eps=1e-6)
+            bitangent = torch.cross(n, tangent, dim=1)
+            along = (filtered + (0.5 * length.float().view(b, 1, 1, 1)).square() / distance2).clamp(1e-6, 1)
+            ht = (half * tangent).sum(1, keepdim=True)
+            hb = (half * bitangent).sum(1, keepdim=True)
+            denom = ht.square() / along + hb.square() / filtered + nh.square()
+            distribution = 1 / (
+                math.pi * (along * filtered).sqrt() * denom.square().clamp_min(1e-10)
+            )
+            filtered = (along * filtered).sqrt()  # Smith term: mean width
         smith_l = nv * (nl.square() * (1 - filtered) + filtered).sqrt()
         smith_v = nl * (nv.square() * (1 - filtered) + filtered).sqrt()
         visibility = 0.5 / (smith_l + smith_v).clamp_min(1e-6)
@@ -161,16 +190,24 @@ def render_specular(
             / (distance2 + radius.square())
         )
         energy = energy * valid * (nv > 0) * weight.view(b, 1, 1, 1)
+        if spec_weight is not None:
+            energy = energy * spec_weight
         if shadow_steps:
             energy = energy * screen_visibility(
                 points, depth, intrinsic, light * scale, valid, shadow_steps
             )
         rgb_energy = energy * color.view(b, 3, 1, 1)
+        if specular_color is not None:
+            rgb_energy = rgb_energy * specular_color
         radiance = radiance + rgb_energy
         # Fresnel polarization at the microfacet, with independent lights adding
         # Stokes vectors, not angles/DoLP. Dielectric IOR inferred from F0.
-        sqrt_f0 = math.sqrt(min(f0, 0.999))
-        ior = (1 + sqrt_f0) / max(1 - sqrt_f0, 1e-6)
+        if torch.is_tensor(f0):
+            sqrt_f0 = f0.clamp(max=0.999).sqrt()
+            ior = (1 + sqrt_f0) / (1 - sqrt_f0).clamp_min(1e-6)
+        else:
+            sqrt_f0 = math.sqrt(min(f0, 0.999))
+            ior = (1 + sqrt_f0) / max(1 - sqrt_f0, 1e-6)
         ct = (1 - (1 - vh.square()) / (ior * ior)).clamp_min(0).sqrt()
         rs = ((vh - ior * ct) / (vh + ior * ct).clamp_min(1e-6)).square()
         rp = ((ior * vh - ct) / (ior * vh + ct).clamp_min(1e-6)).square()

@@ -1,0 +1,52 @@
+# Round 3 with material-aware synthetic highlights (HIGHLIGHT_RENDERER: ggx_material).
+#
+# The plain GGX renderer put gloss on every surface (rock, fur, foliage looked
+# wet) and, with random light positions, mostly produced faint veils. This one:
+#   - segments materials per pixel (DMS46) and lets only plausibly glossy ones
+#     shine: glass, ceramic, metal, polished stone, plastic, water, varnished
+#     wood, leather... never stone, fur, foliage, fabric, paper, sky;
+#   - aims each light at a glossy pixel along its mirror direction, so every
+#     light makes a visible highlight on a surface that can carry one;
+#   - sets exposure per light (clipped cores), dims wide lobes like a real
+#     light of fixed power, and caps each light's visible footprint;
+#   - treats glass/water/mirrors as flat panes (the depth model sees through them).
+# Calibrated against real Hypersim specular (rgb - diffuse, transmission
+# excluded): hole area mean 3.2% (real 3.7%), median 2.8% (real 3.0%).
+# Details: docs/material_highlights.md, utilities/material_highlights.py.
+#
+# Needs DATA/models/dms46/DMS46_v1.pt (unzip
+# https://docs-assets.developer.apple.com/ml-research/datasets/dms/dms46_v1.zip
+# into DATA/models/dms46/). Costs ~0.26 s/image at 896 px (segmentation + render), 2.7 GB.
+BASE_CONFIG: train_v2_pbr_prior_24h_r3.yaml
+
+parameters:
+  NOTES:
+    value: "Round 3 + material-aware GGX highlights (DMS46 materials, mirror-aimed lights, Hypersim-calibrated)"
+  HIGHLIGHT_RENDERER:
+    value: "ggx_material"
+  NUM_LIGHTS:
+    value: [1, 4]  # each light is aimed at a different glossy pixel
+  VAL_NUM_LIGHTS:
+    value: 2
+  PBR_MATERIALS:  # every key is optional; full list + defaults in utilities/material_highlights.py
+    value:
+      GLOSS_SCALE: 1.25  # multiplies every material's P(glossy)
+      EXPOSURE: [0.2, 40.0]  # peak added linear radiance per light (log-uniform); <1 stays faint, >1 clips
+      MAX_VISIBLE_AREA: [0.004, 0.14]  # per-light cap on the visibly changed frame fraction (log-uniform)
+      ROUGHNESS_SCALE: [0.75, 1.8]  # per image: sharper or broader lobes
+      DIMMING_POWER: [0.4, 1.0]  # per light: <1 lets wide lobes stay bright (long falloffs)
+      TUBE_PROB: 0.3  # per light: strip/tube source -> elongated highlight
+      COLOR_TEMPERATURE: [2700.0, 10000.0]  # per light, kelvin
+      DAYLIGHT_SHARE: 0.5  # daylight (5000-10000 K) vs artificial (2700-5000 K)
+      COLORED_LIGHT_PROB: 0.05
+      BLOOM_SIGMA: [1.5, 16.0]  # per image veiling-glare radius (px at 448); replaces HIGHLIGHT_BLOOM
+      BLOOM_STRENGTH: [0.005, 0.2]
+      BUMP_PROB: 0.7  # per image: highlights broken up by texture on wood/leather/tile/paint...
+      GRAZING_PROB: 0.25  # per light: aim at grazing surfaces (long floor streaks)
+  VAL_PBR_MATERIALS:  # frozen eval: fewer extremes (draws are also seeded per batch)
+    value:
+      EXPOSURE: 6.0
+      MAX_VISIBLE_AREA: 0.04
+      ROUGHNESS_SCALE: 1.0
+      BLOOM_SIGMA: 3.0
+      BLOOM_STRENGTH: 0.03
