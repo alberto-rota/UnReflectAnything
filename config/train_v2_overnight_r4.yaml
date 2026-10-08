@@ -1,0 +1,84 @@
+# Overnight round 4: the features that held up, at 896 px.
+#
+# Kept (evidence):
+#   - Unmix-then-inpaint (radiance decoder, clipped-core inpaint weight, pixel
+#     refiner, region/gradient composite losses): sweep v3 a1ga4luz, +1.56 dB
+#     region PSNR over baseline (better on 99% of val batches), no seam at the
+#     repair boundary on the TV/shelf panels.
+#   - Material-aware GGX highlights (HIGHLIGHT_RENDERER: ggx_material, from
+#     feat/material-highlights): user-approved on rendered samples; only glossy
+#     materials shine, lights aimed at them, Hypersim-calibrated hole areas.
+#   - Speed settings validated in the sweep: MoGe level 0, batched grad norms,
+#     no per-step memory cleanup.
+# Off (evidence):
+#   - DATASET_HIGHLIGHT_PSEUDO: -0.10 dB region / +0.35 dB in-hole under shared
+#     masks; the metrics cannot judge it (GT keeps real highlights). Needs a
+#     qualitative check on real-highlight photos first.
+#   - LoRA latent student, context token loss, token normalization, layer
+#     embedding: within noise of baseline (+0.02 / +0.01 / 0.00 dB); the student
+#     costs ~18% more time.
+#   - Surgical highlight model: not yet reviewed; no surgical data in the corpus.
+#
+# Warm start: the sweep's unmix arm (unmix-ijyue7e9), i.e. round-2 best EMA
+# (revived-cloud-1212, trained at 896) + 3 short epochs of unmix at 448 px, so
+# the radiance decoder and pixel refiner start trained.
+# Validation highlights now come from ggx_material: val numbers are not
+# comparable to round 2 or the sweep.
+#
+# Smoke (config/train_v2_overnight_r4_smoke.yaml) passed 2026-10-08: peak 30.3 GB
+# reserved, ~2.3 s/step at batch 2 x 896 px including ggx_material rendering.
+#
+# Launch (shared GB10, 40 GB GPU cap):
+#   setsid nohup scripts/launch_capped.sh tmp/v2_overnight_r4/train.log \
+#     config/train_v2_overnight_r4.yaml > /dev/null 2>&1 < /dev/null &
+BASE_CONFIG: train_v2_material_highlights_r3.yaml
+
+parameters:
+  NOTES:
+    value: "v2 overnight r4: 896px, unmix-then-inpaint + pixel refiner, ggx_material highlights; warm start from sweep v3 unmix arm; dataset pseudo-highlights and JEPA features off"
+  INIT_WEIGHTS:
+    value: "$RESULTS_DIR/unmix-ijyue7e9/models/full_model_weights.pt"
+  INIT_WEIGHTS_COPY:
+    value: {}  # the checkpoint already holds the radiance decoder and refiner
+
+  MODEL:
+    value:
+      TOKEN_INPAINTER:
+        USE_LAYER_EMBEDDING: False
+      LATENT_STUDENT:
+        ENABLED: False
+
+  DATASET_HIGHLIGHT_PSEUDO:
+    value: {ENABLED: False}
+  WEIGHT_DATASET_HOLE_BRIGHTNESS:
+    value: 0.0
+  WEIGHT_TOKEN_CONTEXT:
+    value: 0.0
+  TOKEN_NORMALIZE_LAYERS:
+    value: False
+  JEPA_BLOCK_MASKS:
+    value: {ENABLED: False}
+
+  MOGE_RESOLUTION_LEVEL:
+    value: 0  # MoGe cost scales with its token budget; level 0 kept highlight quality in the sweep
+  AGGRESSIVE_MEMORY_CLEANUP:
+    value: False
+  MEMORY_CLEANUP_FREQUENCY:
+    value: 50
+
+  EPOCHS:
+    value: 6
+  DATASET_SAMPLING:
+    value:
+      SAMPLES_PER_EPOCH: 3600  # smoke: ~2.3 s/step at batch 2 (alone on the GB10) -> ~75 min/epoch + ~5 min val; ~8 h total
+  MAX_VALIDATION_BATCHES:
+    value: 200  # 400 frozen, strided validation images
+  MAX_TEST_BATCHES:
+    value: 100
+
+  WANDB_ENTITY:
+    value: "alberto-rota"
+  WANDB_PROJECT:
+    value: "UnReflectAnythingV2"
+  MLCP_PROJECT:
+    value: "UnReflectAnythingV2"
