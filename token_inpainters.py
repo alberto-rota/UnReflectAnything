@@ -1116,6 +1116,8 @@ class TokenInpainter_MAT(nn.Module):
         hidden_dim: int = 256,
         window_sizes: list[int] | None = None,
         gradient_checkpointing: bool = False,
+        num_layers: int = 4,
+        use_layer_embedding: bool = False,
     ):
         super().__init__()
         self.depths = _stage_depths(depth)
@@ -1156,6 +1158,14 @@ class TokenInpainter_MAT(nn.Module):
             )
         self.tran = nn.ModuleList(stages)
         self.output_proj = FullyConnectedLayer(self.hidden_dim, dim)
+        # One MAT completes every selected DINO layer. A per-layer embedding on
+        # the stem output tells it which one. Zero-initialised: checkpoints
+        # without it load with strict=False and behave identically at step 0.
+        self.layer_embed = (
+            nn.Parameter(torch.zeros(int(num_layers), 1, 1, self.hidden_dim))
+            if use_layer_embedding
+            else None
+        )
 
     def _mat_valid_mask(self, hole: torch.Tensor) -> torch.Tensor:
         """Tokens treated as known by MAT's partial conv and attention.
@@ -1172,7 +1182,6 @@ class TokenInpainter_MAT(nn.Module):
         tokens: [B, N, C]. hole: [B, N] True = missing.
         Returns [B, N, C]. ``layer_idx`` is accepted so the shared caller can pass the DINO layer.
         """
-        del layer_idx
         batch, count, channels = tokens.shape
         side = int(round(count**0.5))
         if side * side != count or side % 4 != 0:
@@ -1190,6 +1199,8 @@ class TokenInpainter_MAT(nn.Module):
         feat, valid = self.conv_first(stem, valid)  # [B, hidden, H, H], [B, 1, H, H]
         x = feature2token(feat)  # [B, N, hidden]
         mask = feature2token(valid)  # [B, N, 1]
+        if self.layer_embed is not None and layer_idx is not None:
+            x = x + self.layer_embed[int(layer_idx) % self.layer_embed.shape[0]]
         x_size = (side, side)
         skips = []
         mid = len(self.tran) // 2
@@ -1230,6 +1241,8 @@ class TokenInpainter_MATResidual(TokenInpainter_MAT):
         hidden_dim: int = 256,
         window_sizes: list[int] | None = None,
         gradient_checkpointing: bool = False,
+        num_layers: int = 4,
+        use_layer_embedding: bool = False,
     ):
         super().__init__(
             dim=dim,
@@ -1239,6 +1252,8 @@ class TokenInpainter_MATResidual(TokenInpainter_MAT):
             hidden_dim=hidden_dim,
             window_sizes=window_sizes,
             gradient_checkpointing=gradient_checkpointing,
+            num_layers=num_layers,
+            use_layer_embedding=use_layer_embedding,
         )
         nn.init.zeros_(self.output_proj.weight)
         nn.init.zeros_(self.output_proj.bias)

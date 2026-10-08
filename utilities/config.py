@@ -348,6 +348,10 @@ def create_model_from_config(
             "grow": int(unmix_config.get("GROW", 3)),
             "feather": int(unmix_config.get("FEATHER", 6)),
         }
+        # JEPA latent student (LoRA context encoder). Default off.
+        from latent_student import latent_student_cfg_from_config
+
+        model_kwargs["latent_student_cfg"] = latent_student_cfg_from_config(model_config)
 
     model = model_class(**model_kwargs).to(device)
     # torch.compile is incompatible with nn.DataParallel; skip when using DataParallel

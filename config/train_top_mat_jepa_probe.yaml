@@ -1,0 +1,33 @@
+# 448px MAT probe with every JEPA feature, against train_top_mat_probe.yaml.
+#
+# Replacement MAT zeroes hole tokens, so I-JEPA multi-block masks on clean
+# context are real masked prediction here (unlike the TOP-observed Prior).
+# Blocks cover 2-8% of the grid each, 1-4 per image on half the samples: the
+# synthetic holes are median 4% of the image, so this is mostly large-hole data.
+BASE_CONFIG: train_top_mat_probe.yaml
+
+parameters:
+  NOTES:
+    value: "TOP+MAT probe 448px + JEPA: latent student, block masks, MAT layer embedding, context token loss"
+  MODEL:
+    value:
+      LATENT_STUDENT:
+        ENABLED: True
+        RANK: 16
+        ALPHA: 16
+        TARGETS: [q_proj, k_proj, v_proj, o_proj, up_proj, down_proj]
+        GRADIENT_CHECKPOINTING: True
+        LR: 1.0e-4
+      TOKEN_INPAINTER:
+        USE_LAYER_EMBEDDING: True
+  JEPA_BLOCK_MASKS:
+    value:
+      ENABLED: True
+      PROB: 0.5
+      NUM_BLOCKS: [1, 4]
+      BLOCK_SCALE: [0.02, 0.08]
+      ASPECT: [0.5, 2.0]
+  WEIGHT_TOKEN_CONTEXT:
+    value: 0.5
+  TOKEN_NORMALIZE_LAYERS:
+    value: True

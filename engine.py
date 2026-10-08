@@ -19,7 +19,12 @@ import wandb
 from logger import get_logger
 from losses import UnReflectLoss
 from loss_utils import paired_specular_targets, specular_inpaint_targets
-from utilities.masking import inpaint_pixel_mask, patch_masks
+from utilities.masking import (
+    check_jepa_block_masks,
+    inpaint_pixel_mask,
+    jepa_block_mask,
+    patch_masks,
+)
 from utilities.specular_rendering import srgb_to_linear
 from highlight_render import HighlightRender
 from utilities.ablation import Ablation
@@ -218,6 +223,7 @@ class Engine:
                 "No trainable RGB repair path; disabling Seam, HPenalty, and DiffuseInHole losses.",
                 context="LOSS",
             )
+        check_jepa_block_masks(self.config, self._unwrap_model())
         self.loss = UnReflectLoss(
             weight_specular_loss=self.config.SPECULAR_LOSS_WEIGHT,
             weight_diffuse_loss=self.config.DIFFUSE_LOSS_WEIGHT,
@@ -305,6 +311,12 @@ class Engine:
             ),
             weight_diffuse_grad_region=float(
                 self.config.get("WEIGHT_DIFFUSE_GRAD_REGION", 0.0) or 0.0
+            ),
+            weight_token_context=float(
+                self.config.get("WEIGHT_TOKEN_CONTEXT", 0.0) or 0.0
+            ),
+            token_normalize_layers=bool(
+                self.config.get("TOKEN_NORMALIZE_LAYERS", False)
             ),
             weight_dataset_hole_brightness=float(
                 self.config.get("WEIGHT_DATASET_HOLE_BRIGHTNESS", 0.0) or 0.0
@@ -1192,6 +1204,21 @@ class Engine:
                         paired_rows,
                         paired_valid.to(pixel_supervision_mask.dtype),
                         pixel_supervision_mask,
+                    )
+                ### JEPA block masks (train only): extra patch-aligned holes on
+                # clean context, graded by the token loss against the teacher.
+                block_cfg = self.config.get("JEPA_BLOCK_MASKS", {}) or {}
+                if is_training and block_cfg.get("ENABLED", False):
+                    pixel_inpaint_mask = pixel_inpaint_mask.bool() | jepa_block_mask(
+                        pixel_inpaint_mask.shape[0],
+                        pixel_inpaint_mask.shape[-2],
+                        pixel_inpaint_mask.shape[-1],
+                        self._unwrap_model().patch_size,
+                        prob=float(block_cfg.get("PROB", 0.5)),
+                        num_blocks=block_cfg.get("NUM_BLOCKS", [1, 4]),
+                        block_scale=block_cfg.get("BLOCK_SCALE", [0.02, 0.08]),
+                        aspect=block_cfg.get("ASPECT", [0.5, 2.0]),
+                        device=pixel_inpaint_mask.device,
                     )
                 patch_inpaint_mask, patch_supervision_mask = patch_masks(
                     pixel_inpaint_mask,

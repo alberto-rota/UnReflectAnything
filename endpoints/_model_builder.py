@@ -247,6 +247,10 @@ def create_model_from_config_minimal(
             "depth": pixel_refiner_config.get("DEPTH", 4),
             "residual_scale": pixel_refiner_config.get("RESIDUAL_SCALE", 0.25),
         }
+        # JEPA latent student (LoRA context encoder). Default off.
+        from latent_student import latent_student_cfg_from_config
+
+        model_kwargs["latent_student_cfg"] = latent_student_cfg_from_config(model_config)
 
     model = model_class(**model_kwargs).to(device)
     if verbose:
