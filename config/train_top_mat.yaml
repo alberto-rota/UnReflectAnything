@@ -1,0 +1,87 @@
+# Experimental TOP-inspired rendering with residual MAT (not TOP replay).
+# Retains the current v2 datasets, image size and optimisation unless overridden.
+# TOP itself used TokenInpainter_Prior at 448px with a different mask contract.
+BASE_CONFIG: train_v2.yaml
+
+parameters:
+  NOTES:
+    value: "TOP-style highlights + MAT; actual RGB-change mask and RGB repair supervision"
+  MODEL:
+    value:
+      DETACH_INPAINTED_TOKENS_FOR_DECODER: False  # Frozen DPT weights still pass RGB gradients into MAT.
+      TOKEN_INPAINTER:
+        TOKEN_INPAINTER_CLASS: TokenInpainter_MATResidual
+      DECODERS:
+        highlight:
+          DECODER_LR: 5.0e-5
+          NUM_FUSION_BLOCKS_TRAINABLE: 0
+          TRAIN_RGB_HEAD: True
+  WEIGHT_DIFFUSE_INHOLE:
+    value: 1.0  # Target is pre-synthetic RGB, restricted to supervised synthetic holes.
+  SURFACE_ROUGHNESS:
+    value: 8
+  INTENSITY:
+    value: 1.5
+  HIGHLIGHT_COMPOSITE:
+    value: "over"
+  HIGHLIGHT_FALLOFF:
+    value: 0.55  # Crop the rendered lobe, not labels after compositing.
+  HIGHLIGHT_DENSITY:
+    value: 0.0
+  LIGHT_COLOR_JITTER:
+    value: 0.0
+  NUM_LIGHTS:
+    value: 1
+  HIGHLIGHT_BLOOM:
+    value:
+      STRENGTH: 0.0
+  LARGE_HIGHLIGHTS:
+    value:
+      PROB: 0.0
+  HIGHLIGHT_CURRICULUM:
+    value:
+      EPOCHS: 0
+  DATASET_HIGHLIGHT_THRESHOLD:
+    value: 0.93
+  DATASET_HIGHLIGHT_DILATION:
+    value: 25
+  DATASET_HIGHLIGHT_USE_LUMINANCE:
+    value: False
+  TRAIN_DATASET_HIGHLIGHTS_AS_HOLES:
+    value: False  # Bright pixels in unpaired RGB photos have no removal target.
+  HLREG_MASK_DATASET_HIGHLIGHTS:
+    value: True  # Do not label those unknown pixels as either positive or negative.
+  INPAINT_MASK_THRESHOLD:
+    value: 0.2  # Minimum per-channel RGB change worth replacing.
+  SYNTHETIC_MASK_SCORE:
+    value: "rgb_change"  # Head learns the score that defines the repair mask.
+  INPAINT_MASK_DILATION:
+    value: 1
+  INPAINT_SOFT_COMPOSITE:
+    value: False
+  TRAIN_INPAINT_MASK_OVERRIDE:
+    value: True
+  WEIGHT_HIGHLIGHT_FALSE_POSITIVE:
+    value: 0.0
+  HLREG_USE_LOGITS_BCE:
+    value: True  # Nonzero gradient even when the predicted sigmoid saturates.
+  TOKEN_LAYER_WEIGHTS:
+    value: null
+  VAL_SURFACE_ROUGHNESS:
+    value: 8
+  VAL_INTENSITY:
+    value: 1.5
+  VAL_HIGHLIGHT_FALLOFF:
+    value: 0.55
+  VAL_HIGHLIGHT_DENSITY:
+    value: 0.0
+  VAL_NUM_LIGHTS:
+    value: 1
+  VAL_LIGHT_COLOR_JITTER:
+    value: 0.0
+  VAL_HIGHLIGHT_BLOOM:
+    value:
+      STRENGTH: 0.0
+  VAL_LARGE_HIGHLIGHTS:
+    value:
+      PROB: 0.0

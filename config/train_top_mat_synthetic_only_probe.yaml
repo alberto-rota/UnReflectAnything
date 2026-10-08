@@ -1,0 +1,13 @@
+# Bounded test of excluding unknown real highlights from both detector labels
+# and repair holes. Synthetic corruption retains its exact original RGB target.
+BASE_CONFIG: train_top_mat_compact_long.yaml
+
+parameters:
+  NOTES:
+    value: "TOP+MAT residual synthetic-only hole; real bright pixels ignored"
+  TRAIN_DATASET_HIGHLIGHTS_AS_HOLES:
+    value: False
+  HLREG_MASK_DATASET_HIGHLIGHTS:
+    value: True
+  EPOCHS:
+    value: 1

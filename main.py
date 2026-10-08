@@ -18,6 +18,7 @@ from logger import get_logger
 from utilities.system_ops import titlescreen
 from typing import Dict, Any, Optional
 from utilities.config import DISTRIBUTE_DDP, DISTRIBUTE_DP, DISTRIBUTE_SINGLEGPU
+from utilities.model import load_warm_start
 
 logger = get_logger(__name__).set_context("IMPORT")
 
@@ -182,6 +183,22 @@ def run_pipeline(mode: str = "train", config: Optional[Dict[str, Any]] = None) -
         unknown_args=unknown,
         boot_mode=args.boot,
     )
+    # Hard cap on this process's CUDA caching allocator. On unified-memory GPUs
+    # (GB10) GPU allocations come out of system RAM; exhausting it hangs the
+    # NVIDIA driver and the whole machine. With the cap, an oversized batch
+    # raises torch.OutOfMemoryError in this process instead.
+    # Env URA_MAX_GPU_MEMORY_GB overrides config MAX_GPU_MEMORY_GB; unset = no cap.
+    max_gpu_gb = os.environ.get("URA_MAX_GPU_MEMORY_GB") or config.get(
+        "MAX_GPU_MEMORY_GB", None
+    )
+    if max_gpu_gb and torch.cuda.is_available():
+        total_bytes = torch.cuda.get_device_properties(0).total_memory
+        fraction = min(1.0, float(max_gpu_gb) * 1e9 / total_bytes)
+        torch.cuda.set_per_process_memory_fraction(fraction, 0)
+        logger.info(
+            f"GPU memory cap: {float(max_gpu_gb):.1f} GB "
+            f"({fraction:.3f} of {total_bytes / 1e9:.1f} GB)"
+        )
     if config.get("SEED") is not None:
         seed = int(config["SEED"])
         random.seed(seed)
@@ -332,6 +349,33 @@ def run_pipeline(mode: str = "train", config: Optional[Dict[str, Any]] = None) -
                 # Normal training (new run)
                 # Create model
                 model = create_model_from_config(config, DEVICE)
+                # Opt-in warm start for a NEW run: load weights from a previous
+                # run's checkpoint (e.g. full_model_weights.pt). Optimizer, LR
+                # schedule, EMA and W&B start fresh; this is not --resume-run.
+                init_weights = config.get("INIT_WEIGHTS", None)
+                if init_weights:
+                    init_path = os.path.expandvars(str(init_weights))
+                    init_data = torch.load(
+                        init_path, map_location="cpu", mmap=True, weights_only=False
+                    )
+                    init_state = init_data.get("model_state_dict", init_data)
+                    copied, kept = load_warm_start(
+                        model,
+                        init_state,
+                        copy_prefixes=config.get("INIT_WEIGHTS_COPY", None) or {},
+                    )
+                    if copied or kept:
+                        new_modules = sorted({".".join(k.split(".")[:2]) for k in kept})
+                        logger.warning(
+                            f"INIT_WEIGHTS: {len(copied)} keys copied via "
+                            f"INIT_WEIGHTS_COPY, {len(kept)} new keys keep their "
+                            f"initialization {new_modules}"
+                        )
+                    logger.info(
+                        f"Initialized weights from {init_path} "
+                        f"(source epoch {init_data.get('epoch', '?')})"
+                    )
+                    del init_data, init_state
                 model = wrap_model_for_parallelization(model, config)
 
                 # Initialize engine

@@ -1,0 +1,12 @@
+# Same data/objective/budget as ablate_top_prior.yaml, observed-hole MAT.
+BASE_CONFIG: ablate_top_mat_common.yaml
+
+parameters:
+  NOTES:
+    value: "matched ablation TOP-observed MAT 448px COCO seed2026"
+  MODEL:
+    value:
+      TOKEN_INPAINTER:
+        TOKEN_INPAINTER_CLASS: TokenInpainter_MATObserved
+  INPAINT_FEED_RAW_MASK:
+    value: True  # Edit hole remains True; MAT internally treats its observed tokens as valid.

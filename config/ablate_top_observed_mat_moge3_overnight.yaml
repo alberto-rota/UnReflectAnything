@@ -1,0 +1,8 @@
+# Equal-budget observed-token MAT comparison under the same MoGe 3 geometry.
+BASE_CONFIG: ablate_top_observed_mat_overnight.yaml
+
+parameters:
+  NOTES:
+    value: "overnight matched TOP-observed MAT with MoGe 3 ViT-L geometry, fixed 128-batch validation"
+  MOGE_MODEL:
+    value: "Ruicheng/moge-3-vitl"

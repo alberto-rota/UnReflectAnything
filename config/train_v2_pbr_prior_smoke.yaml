@@ -1,0 +1,32 @@
+# Throughput / integration smoke test for train_v2_pbr_prior_24h.yaml:
+# 8 images per dataset, 5 training batches, 2 val + 2 test batches, no W&B.
+BASE_CONFIG: train_v2_pbr_prior_24h.yaml
+
+parameters:
+  NOTES:
+    value: "smoke: v2 PBR Prior 896px timing"
+  FEW_IMAGES_ALL_DATASETS:
+    value: True
+  DATASET_SAMPLING:
+    value:
+      SAMPLES_PER_EPOCH: 32
+  EPOCHS:
+    value: 1
+  MAX_VALIDATION_BATCHES:
+    value: 2
+  MAX_TEST_BATCHES:
+    value: 2
+  NUM_WORKERS:
+    value: 4
+  BATCH_SIZE:
+    value: 4  # measure peak GPU memory, then size the 24h batch to the 40 GB cap
+  MEMORY_MONITORING:
+    value: True
+  LOG_INTERVAL:
+    value: 1
+  IMAGE_LOG_INTERVAL:
+    value: 2
+  NO_WANDB:
+    value: True
+  MLCP_ENABLED:
+    value: False

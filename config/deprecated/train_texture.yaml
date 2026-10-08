@@ -1,0 +1,15 @@
+BASE_CONFIG: train_rewrite.yaml
+
+parameters:
+  MODEL:
+    value:
+      PIXEL_REFINER:
+        ENABLED: True
+        ARCHITECTURE: multiscale
+        CHANNELS: 48
+        DEPTH: 4
+        RESIDUAL_SCALE: 0.25
+        LR: 1.0e-4
+
+  NOTES:
+    value: "texture experiment: masked multiscale RGB refiner with clean-hole supervision"

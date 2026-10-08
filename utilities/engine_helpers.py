@@ -2,6 +2,7 @@
 Helpers for the training Engine: compositing, metrics formatting, image conversion,
 visualization logging, tensor cleanup, checkpoint loading, and evaluation metrics.
 """
+
 import os
 from typing import Any, Callable, Dict, Optional
 
@@ -80,20 +81,17 @@ def compute_eval_metrics(
     Args:
         pred_decomposition: Model output dict (diffuse, specular, rgb_highlighted).
         gt_decomposition: Ground truth dict with same keys.
-        phase: "Training", "Validation", or "Test". Supervision mask used only when "Training".
+        phase: "Training", "Validation", or "Test". All phases use the same valid-target mask.
         pixel_supervision_mask: Optional [B, 1, H, W] mask for diffuse metrics.
         pixel_inpaint_mask: Optional [B, 1, H, W] highlight/repair-region mask. Used to log
-            IN-MASK diffuse metrics in EVERY phase. The default diffuse metrics above are
-            computed over the supervision-complement (everything EXCEPT highlights), so they
-            are blind to whether the highlight was removed and are gameable by an identity
-            map; the in-mask metrics restrict to the region the model actually repairs and
-            are the faithful comparison/selection signal.
+            IN-MASK diffuse metrics in EVERY phase. GT-based in-mask metrics use only
+            repair pixels with valid pre-synthetic RGB targets.
 
     Returns:
         Dict of metric names to float values (e.g. "PSNR/diffuse", "PSNR/diffuse_inmask").
     """
     out: Dict[str, float] = {}
-    eval_mask = pixel_supervision_mask if phase == "Training" else None
+    eval_mask = pixel_supervision_mask
     try:
         if "diffuse" in pred_decomposition and "diffuse" in gt_decomposition:
             pdiff = pred_decomposition["diffuse"].detach()
@@ -108,19 +106,21 @@ def compute_eval_metrics(
                 mse_metric(pdiff, gt, mask=eval_mask, reduction="mean").item()
             )
             # IN-MASK (highlight repair region) diffuse metrics — logged for all phases.
-            # NOTE: gt diffuse still contains REAL highlights, so these are most faithful
-            # over the SYNTHETIC-highlight portion; evaluate on a fixed held-out synthetic
-            # distribution for cross-run comparison. HighlightSuppression below is GT-free.
+            # The teacher still contains real highlights. Exclude those pixels
+            # in every phase; do not reward copying them in validation.
             if pixel_inpaint_mask is not None:
                 im = pixel_inpaint_mask.detach().float()
+                scored_im = (
+                    im * eval_mask.detach().float() if eval_mask is not None else im
+                )
                 out["PSNR/diffuse_inmask"] = float(
-                    psnr_metric(pdiff, gt, mask=im, reduction="mean").item()
+                    psnr_metric(pdiff, gt, mask=scored_im, reduction="mean").item()
                 )
                 out["SSIM/diffuse_inmask"] = float(
-                    ssim_metric(pdiff, gt, mask=im, reduction="mean").item()
+                    ssim_metric(pdiff, gt, mask=scored_im, reduction="mean").item()
                 )
                 out["MSE/diffuse_inmask"] = float(
-                    mse_metric(pdiff, gt, mask=im, reduction="mean").item()
+                    mse_metric(pdiff, gt, mask=scored_im, reduction="mean").item()
                 )
                 if "rgb_highlighted" in gt_decomposition:
                     # Fraction of luminance removed inside the mask (input -> diffuse).
@@ -188,7 +188,9 @@ def add_image_safely(
     log_key = key
     if isinstance(phase, str):
         if phase == "Test" and test_idx is not None:
-            if key.startswith("Test/") and not key.startswith(f"Test/test_idx_{test_idx}/"):
+            if key.startswith("Test/") and not key.startswith(
+                f"Test/test_idx_{test_idx}/"
+            ):
                 log_key = key.replace("Test/", f"Test/test_idx_{test_idx}/", 1)
             elif not key.startswith(f"Test/test_idx_{test_idx}/"):
                 log_key = f"Test/test_idx_{test_idx}/{key}"
@@ -248,9 +250,7 @@ def create_model_from_checkpoint(
         else:
             return None
 
-    checkpoint = torch.load(
-        checkpoint_path, map_location=device, weights_only=False
-    )
+    checkpoint = torch.load(checkpoint_path, map_location=device, weights_only=False)
     model_class_name = checkpoint.get("model_class_name")
     model_class_module = checkpoint.get("model_class_module")
 
@@ -258,6 +258,7 @@ def create_model_from_checkpoint(
         return None
 
     import importlib
+
     module = importlib.import_module(model_class_module)
     model_class = getattr(module, model_class_name)
     model = model_class()
@@ -269,7 +270,9 @@ def create_model_from_checkpoint(
         "model": model,
         "optimizer_state_dict": checkpoint.get("optimizer_state_dict"),
         "LRscheduler_state_dict": checkpoint.get("LRscheduler_state_dict"),
-        "LRschedulerPlateau_state_dict": checkpoint.get("LRschedulerPlateau_state_dict"),
+        "LRschedulerPlateau_state_dict": checkpoint.get(
+            "LRschedulerPlateau_state_dict"
+        ),
         "scheduler_state_dict": checkpoint.get("scheduler_state_dict"),
         "epoch": checkpoint.get("epoch"),
         "config": checkpoint.get("config"),

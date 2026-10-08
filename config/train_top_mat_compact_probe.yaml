@@ -1,0 +1,10 @@
+# Matched residual/logit-BCE experiment with physically smaller synthetic lobes.
+BASE_CONFIG: train_top_mat_residual_probe.yaml
+
+parameters:
+  NOTES:
+    value: "TOP+MAT compact-lobe residual logit-BCE 448px COCO probe"
+  HIGHLIGHT_FALLOFF:
+    value: 0.55
+  VAL_HIGHLIGHT_FALLOFF:
+    value: 0.55

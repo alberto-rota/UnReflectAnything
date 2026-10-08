@@ -2,6 +2,7 @@
 Visualization helpers for the training Engine: building comparison panels,
 individual images for wandb logging, and preparing decomposition dicts for logging.
 """
+
 import gc
 import math
 from typing import Any, Callable, Optional
@@ -9,6 +10,7 @@ from typing import Any, Callable, Optional
 import torch
 
 from utilities.model import patch_mask_to_pixel_mask
+from utilities.specular_rendering import linear_to_srgb
 from utilities.visualization import panelize, rgb
 
 
@@ -16,7 +18,9 @@ def _make_black_image(size=(448, 448)):
     return torch.zeros(3, size[0], size[1])
 
 
-def _prepare_img_tensor(t: Optional[torch.Tensor]) -> tuple[Optional[torch.Tensor], bool]:
+def _prepare_img_tensor(
+    t: Optional[torch.Tensor],
+) -> tuple[Optional[torch.Tensor], bool]:
     """Returns (tensor_CHW, is_grayscale). tensor_CHW is [C,H,W] with C in {1,3}."""
     if not isinstance(t, torch.Tensor):
         return None, False
@@ -36,9 +40,7 @@ def _prepare_img_tensor(t: Optional[torch.Tensor]) -> tuple[Optional[torch.Tenso
 
 
 # Type for the callback: (viz_dict, key, tensor, caption, batch_idx, phase, test_idx) -> None
-AddImageFn = Callable[
-    [dict, str, Any, str, int, Optional[str], Optional[int]], None
-]
+AddImageFn = Callable[[dict, str, Any, str, int, Optional[str], Optional[int]], None]
 
 
 def prepare_decomposition_dicts_for_logging(
@@ -56,7 +58,10 @@ def prepare_decomposition_dicts_for_logging(
     add token_inpaint, token_sup, pixel_supervision_mask visuals and remove debug keys.
     Mutates both dicts in place.
     """
-    if "tokens_teacher" not in gt_decomposition or "tokens_completed" not in pred_decomposition:
+    if (
+        "tokens_teacher" not in gt_decomposition
+        or "tokens_completed" not in pred_decomposition
+    ):
         return
     # Shapes: [B, npatches, embed_dim]
     _, npatches, embed_dim = gt_decomposition["tokens_teacher"][-1].shape
@@ -90,8 +95,30 @@ def prepare_decomposition_dicts_for_logging(
         .detach()[0]
     )
 
-    gt_decomposition["token_inpaint"] = _token_rgb(teacher_chw, pca, resize) * inpaint_pixel
-    pred_decomposition["token_inpaint"] = _token_rgb(pred_last, pca, resize) * inpaint_pixel
+    gt_decomposition["inpaint_hole"] = inpaint_pixel
+    pred_decomposition["inpaint_hole"] = pred_decomposition["highlight_mask"].detach()[
+        0
+    ]
+    gt_decomposition["input_rgb"] = gt_decomposition["rgb_highlighted"]
+    # Unmix recipe: radiance shown in sRGB so faint falloff is visible.
+    if "radiance_target" in gt_decomposition:
+        gt_decomposition["radiance"] = linear_to_srgb(
+            gt_decomposition.pop("radiance_target")
+        )
+    for key in ("dataset_hole", "repair_region"):
+        if key in gt_decomposition:
+            gt_decomposition[key] = gt_decomposition[key].float()
+    if "radiance" in pred_decomposition:
+        pred_decomposition["radiance"] = linear_to_srgb(
+            pred_decomposition["radiance"].detach()
+        )
+    pred_decomposition["input_rgb"] = gt_decomposition["rgb_highlighted"]
+    gt_decomposition["token_inpaint"] = (
+        _token_rgb(teacher_chw, pca, resize) * inpaint_pixel
+    )
+    pred_decomposition["token_inpaint"] = (
+        _token_rgb(pred_last, pca, resize) * inpaint_pixel
+    )
     gt_decomposition["pixel_supervision_mask"] = rgb(
         pixel_supervision_mask.int(),
         resize=resize,
@@ -106,7 +133,14 @@ def prepare_decomposition_dicts_for_logging(
     gt_decomposition["token_sup"] = _token_rgb(teacher_chw, pca, resize) * sup_inpaint
     pred_decomposition["token_sup"] = _token_rgb(pred_last, pca, resize) * sup_inpaint
 
-    for key in ("masked_diffuse", "patch_mask_sup", "masked_tokens", "supervision_mask", "tokens_teacher", "specular"):
+    for key in (
+        "masked_diffuse",
+        "patch_mask_sup",
+        "masked_tokens",
+        "supervision_mask",
+        "tokens_teacher",
+        "specular",
+    ):
         gt_decomposition.pop(key, None)
     for key in ("tokens_completed", "tokens_inpainted"):
         pred_decomposition.pop(key, None)
@@ -124,23 +158,27 @@ def create_visualization_images(
     phase: Optional[str] = None,
     test_idx: Optional[int] = None,
     also_save_individual_images: bool = False,
-    
+    mobile_friendly: bool = False,
 ) -> dict:
     """
     Build visualization dict (comparison panel and/or individual images).
     add_image_fn(viz_dict, key, tensor, caption, batch_idx, phase, test_idx) is
     called for each image to add (e.g. to log to wandb).
     """
-    
     if as_single_panel:
         visualization_dict = {}
         if simplified:
-            all_keys = ["diffuse","highlight","rgb_highlighted","token_sup"]
+            all_keys = ["input_rgb", "inpaint_hole", "diffuse", "token_sup"]
+            all_keys += [
+                k
+                for k in ("radiance", "inpaint_weight", "dataset_hole")
+                if k in pred_decomposition or k in gt_decomposition
+            ]
         else:
-            all_keys = list(
-                sorted(set(pred_decomposition.keys()) | set(gt_decomposition.keys()))
+            all_keys = sorted(
+                set(pred_decomposition.keys()) | set(gt_decomposition.keys())
             )
-        
+
         prediction_row = panelize(
             *[
                 (
@@ -160,11 +198,7 @@ def create_visualization_images(
                             ),
                         },
                     )
-                )(
-                    _prepare_img_tensor(
-                        pred_decomposition.get(comp_name)
-                    )
-                )
+                )(_prepare_img_tensor(pred_decomposition.get(comp_name)))
                 for comp_name in all_keys
             ],
             mode="horizontal",
@@ -189,18 +223,17 @@ def create_visualization_images(
                             ),
                         },
                     )
-                )(
-                    _prepare_img_tensor(
-                        gt_decomposition.get(comp_name)
-                    )
-                )
+                )(_prepare_img_tensor(gt_decomposition.get(comp_name)))
                 for comp_name in all_keys
             ],
             mode="horizontal",
         )
 
         prediction_panel_loggable = panelize(
-            prediction_row, gt_row, mode="vertical" if len(all_keys) > 1 else "horizontal", resize_to_match=False
+            prediction_row,
+            gt_row,
+            mode="vertical" if len(all_keys) > 1 else "horizontal",
+            resize_to_match=False,
         )
         add_image_fn(
             visualization_dict,
@@ -302,10 +335,7 @@ def create_visualization_images(
         ("images/GT_Highlight", "highlight", "Input RGB Highlighted Image"),
     ]
     for key, tensor_key, caption in input_images:
-        if (
-            tensor_key in gt_decomposition
-            and gt_decomposition[tensor_key] is not None
-        ):
+        if tensor_key in gt_decomposition and gt_decomposition[tensor_key] is not None:
             add_image_fn(
                 visualization_dict,
                 key,
@@ -318,7 +348,11 @@ def create_visualization_images(
     if sample is not None:
         for comp_name, comp_tensor in sample.items():
             if comp_name in [
-                "rgb", "f_spec", "rgb_highlighted", "intrinsics", "supervision_mask",
+                "rgb",
+                "f_spec",
+                "rgb_highlighted",
+                "intrinsics",
+                "supervision_mask",
             ] or not isinstance(comp_tensor, torch.Tensor):
                 continue
             display_name = comp_name.replace("_", " ").title()

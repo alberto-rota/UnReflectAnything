@@ -9,6 +9,7 @@ import numpy as np
 import pandas as pd
 import torch
 import torch.nn as nn
+import torch.nn.functional as F
 import torch.distributed as dist
 import math
 
@@ -17,9 +18,11 @@ import utilities.engine_initializers as initialize
 import wandb
 from logger import get_logger
 from losses import UnReflectLoss
+from loss_utils import paired_specular_targets, specular_inpaint_targets
+from utilities.masking import inpaint_pixel_mask, patch_masks
+from utilities.specular_rendering import srgb_to_linear
 from highlight_render import HighlightRender
 from utilities.ablation import Ablation
-from utilities.model import pixel_mask_to_patch_mask
 from utilities import engine_helpers
 from utilities import engine_memory
 from utilities import engine_visualization as engine_viz
@@ -147,9 +150,15 @@ class Engine:
             else:
                 # Temporary placeholder; will be updated upon resume
                 self.config["name"] = "resuming"
-        self.add_highlights = HighlightRender(height=self.height, width=self.width).to(
-            self.device
-        )
+        self.add_highlights = HighlightRender(
+            height=self.height,
+            width=self.width,
+            geometry_model_name=self.config.get("MOGE_MODEL", "Ruicheng/moge-3-vitl"),
+            geometry_resolution_level=int(self.config.get("MOGE_RESOLUTION_LEVEL", 4)),
+            geometry_refine_steps=int(self.config.get("MOGE_REFINE_STEPS", 1)),
+            geometry_use_fp16=bool(self.config.get("MOGE_USE_FP16", True)),
+            compile_specular=bool(self.config.get("PBR_COMPILE", False)),
+        ).to(self.device)
 
         # Save hyperparameters to json only when not resuming (rank 0 only when DDP)
         if not self._will_resume and self._is_main_process():
@@ -196,10 +205,17 @@ class Engine:
         refiner_trainable = refiner is not None and any(
             p.requires_grad for p in refiner.parameters()
         )
-        rgb_repair_frozen = diffuse_decoder_frozen and not refiner_trainable
+        # A frozen decoder still backpropagates to its input tokens. Only disable
+        # RGB losses when *both* the decoder and the input-token path are frozen.
+        tokens_detached = bool(
+            getattr(self._unwrap_model(), "detach_inpainted_tokens_for_decoder", True)
+        )
+        rgb_repair_frozen = (
+            diffuse_decoder_frozen and tokens_detached and not refiner_trainable
+        )
         if rgb_repair_frozen and self._is_main_process():
             self.logger.info(
-                "Diffuse decoder and refiner are frozen; disabling Seam, HPenalty, and DiffuseInHole losses.",
+                "No trainable RGB repair path; disabling Seam, HPenalty, and DiffuseInHole losses.",
                 context="LOSS",
             )
         self.loss = UnReflectLoss(
@@ -217,6 +233,10 @@ class Engine:
             hlreg_balance_mode=self.config.get("HLREG_BALANCE_MODE", "none"),
             hlreg_pos_weight=float(self.config.get("HLREG_POS_WEIGHT", 1.0)),
             hlreg_focal_gamma=float(self.config.get("HLREG_FOCAL_GAMMA", 0.0)),
+            hlreg_use_logits_bce=bool(self.config.get("HLREG_USE_LOGITS_BCE", False)),
+            hlreg_mask_dataset_highlights=bool(
+                self.config.get("HLREG_MASK_DATASET_HIGHLIGHTS", False)
+            ),
             # Highlight rendering parameters
             highlight_color=tuple(self.config.get("HIGHLIGHT_COLOR", [1.0, 1.0, 1.0])),
             clamp_reconstruction=bool(self.config.get("CLAMP_RECONSTRUCTION", True)),
@@ -271,6 +291,25 @@ class Engine:
                 )
                 else None
             ),
+            weight_highlight_false_positive=float(
+                self.config.get("WEIGHT_HIGHLIGHT_FALSE_POSITIVE", 0.0) or 0.0
+            ),
+            highlight_fp_threshold=float(
+                self.config.get("INPAINT_MASK_THRESHOLD", 0.2)
+            ),
+            highlight_fp_dilation=int(self.config.get("INPAINT_MASK_DILATION", 3)),
+            weight_radiance=float(self.config.get("WEIGHT_RADIANCE", 0.0) or 0.0),
+            weight_unmix=float(self.config.get("WEIGHT_UNMIX", 0.0) or 0.0),
+            weight_diffuse_region=float(
+                self.config.get("WEIGHT_DIFFUSE_REGION", 0.0) or 0.0
+            ),
+            weight_diffuse_grad_region=float(
+                self.config.get("WEIGHT_DIFFUSE_GRAD_REGION", 0.0) or 0.0
+            ),
+            weight_dataset_hole_brightness=float(
+                self.config.get("WEIGHT_DATASET_HOLE_BRIGHTNESS", 0.0) or 0.0
+            ),
+            dataset_hole_margin=float(self.config.get("DATASET_HOLE_MARGIN", 0.05)),
         ).to(self.device)
 
         # ---- v2 optimisation features -------------------------------------
@@ -342,6 +381,60 @@ class Engine:
         if self._distribute in ("dp", "ddp"):
             return self.model.module
         return self.model
+
+    def _pseudo_dataset_highlights(self, clean_tokens, clean_rgb, cfg, paired_rows):
+        """Label the photo's own highlights with the model's highlight detector.
+
+        Args:
+            clean_tokens: Teacher DINO tokens of ``clean_rgb``.
+            clean_rgb: [B, 3, H, W] image before synthetic highlights.
+            cfg: ``DATASET_HIGHLIGHT_PSEUDO`` dict.
+            paired_rows: [B, 1, 1, 1] bool rows with a rendered diffuse target
+                (their highlights are already supervised), or None.
+
+        Returns:
+            hole [B, 1, H, W] bool: compact, bright detections to repair.
+            unsupervised [B, 1, H, W] bool: every detection, dilated; the photo
+                is not a diffuse target there.
+        """
+        from models import detect_sky_mask
+
+        amp_ctx = (
+            torch.autocast(device_type="cuda", dtype=self.amp_dtype)
+            if self.use_amp
+            else nullcontext()
+        )
+        detector = self._unwrap_model().decoders["highlight"]
+        was_training = detector.training
+        detector.eval()  # no dropout on the labels
+        with torch.no_grad(), amp_ctx:
+            score = detector(clean_tokens)
+        detector.train(was_training)
+        score = score.float()
+        if score.shape[-2:] != clean_rgb.shape[-2:]:
+            score = F.interpolate(
+                score, size=clean_rgb.shape[-2:], mode="bilinear", align_corners=False
+            )
+        not_sky = detect_sky_mask(clean_rgb) <= 0.5
+        detected = (score > float(cfg.get("LOW_THRESHOLD", 0.1))) & not_sky
+        unsupervised = inpaint_pixel_mask(
+            detected.float(), 0.5, int(cfg.get("EXCLUDE_DILATION", 25))
+        )
+        # The detector alone may answer for white albedo; a highlight to remove
+        # must also be near the top of the sensor range in the photo.
+        bright = clean_rgb.amax(1, keepdim=True) >= float(cfg.get("MIN_PEAK", 0.8))
+        strong = (score > float(cfg.get("THRESHOLD", 0.3))) & bright & not_sky
+        hole = inpaint_pixel_mask(
+            strong.float(), 0.5, int(self.config.get("INPAINT_MASK_DILATION", 3))
+        )
+        # Large detections are bright objects or overexposure, not highlights:
+        # keep them out of supervision but do not ask for a repair.
+        area = hole.float().mean((1, 2, 3), keepdim=True)
+        hole = hole & (area <= float(cfg.get("MAX_AREA", 0.08)))
+        if paired_rows is not None:
+            hole = hole & ~paired_rows
+            unsupervised = unsupervised & ~paired_rows
+        return hole, unsupervised
 
     def composite_specular_diffuse(
         self, specular: torch.Tensor, diffuse: torch.Tensor
@@ -889,6 +982,30 @@ class Engine:
             if phase == "Training" and self.balanced_sampler is not None:
                 self.balanced_sampler.set_epoch(self.step["epoch"])
                 _sampler = self.balanced_sampler
+            # Opt-in: evaluate a fixed, evenly strided subset of the concatenated
+            # Validation/Test datasets instead of only their first N batches
+            # (which, with an unshuffled ConcatDataset, come from one dataset).
+            # MAX_VALIDATION_BATCHES / MAX_TEST_BATCHES bound the subset size.
+            if not is_training and bool(self.config.get("EVAL_SUBSET_STRIDED", False)):
+                limit_key = (
+                    "MAX_VALIDATION_BATCHES" if phase == "Validation" else "MAX_TEST_BATCHES"
+                )
+                subset_batches = int(self.config.get(limit_key, 0) or 0)
+                n_take = subset_batches * self.batch_size
+                if subset_batches > 0 and n_take < len(dataset):
+                    indices = (
+                        torch.linspace(0, len(dataset) - 1, steps=n_take)
+                        .round()
+                        .long()
+                        .unique()
+                        .tolist()
+                    )
+                    dataset = torch.utils.data.Subset(dataset, indices)
+                    self.logger.info(
+                        f"Strided eval subset: {len(indices)} samples "
+                        f"({subset_batches} batches) of {len(self.dataset[phase])}",
+                        context=phase.upper(),
+                    )
             dataloader = torch.utils.data.DataLoader(
                 dataset,
                 batch_size=self.batch_size,
@@ -898,7 +1015,9 @@ class Engine:
                 drop_last=True,
                 pin_memory=self.config.PIN_MEMORY,
                 prefetch_factor=self.config.PREFETCH_FACTOR,
-                shuffle=self.config.SHUFFLE if _sampler is None else False,
+                shuffle=bool(self.config.SHUFFLE) and is_training
+                if _sampler is None
+                else False,
                 sampler=_sampler,
             )
 
@@ -919,9 +1038,16 @@ class Engine:
 
         # Get image logging frequency from config
         image_log_interval = self.config.get("IMAGE_LOG_INTERVAL", 20)
+        validation_limit = (
+            int(self.config.get("MAX_VALIDATION_BATCHES", 0) or 0)
+            if phase == "Validation"
+            else 0
+        )
 
         with self.choose_if_grad(phase):
             for batch_idx, sample in enumerate(dataloader):
+                if validation_limit and batch_idx >= validation_limit:
+                    break
                 # Strategic memory cleanup at batch start
                 if batch_idx == 0 or batch_idx % self.memory_cleanup_frequency == 0:
                     torch.cuda.empty_cache()
@@ -930,12 +1056,12 @@ class Engine:
 
                 # Calculate step for warmup logic
                 step = self.step["epoch"] * len(dataloader) + batch_idx
+                self._log_step = step
 
-                # Determine if we should log images on this batch
+                # Interval 1 means every batch. The old gate required interval > 1,
+                # so a config of 1 logged nothing until the final batch of the epoch.
                 log_images_this_batch = (
-                    batch_idx > 0
-                    and batch_idx % image_log_interval == 0
-                    and image_log_interval > 1
+                    image_log_interval > 0 and batch_idx % image_log_interval == 0
                 ) or (batch_idx == len(dataloader) - 1 and not images_logged)
 
                 # Warmup logic
@@ -945,7 +1071,7 @@ class Engine:
                     for param_group in self.optimizer.param_groups:
                         param_group["lr"] = current_lr
 
-                ### Add synthetic highlights (Blinn-Phong on MoGe normals).
+                ### Add fresh synthetic highlights on MoGe geometry.
                 # All render kwargs (frozen-eval pinning, v2 knobs, curriculum)
                 # are resolved by utilities.highlight_schedule.build_render_kwargs.
                 # During Validation/Test with FREEZE_VAL_HIGHLIGHTS the highlight
@@ -964,6 +1090,41 @@ class Engine:
                     torch.manual_seed(_val_seed)
                     if torch.cuda.is_available():
                         torch.cuda.manual_seed_all(_val_seed)
+
+                ### Datasets with a rendered diffuse pair (PAIRED_GT, Hypersim)
+                # supervise rgb -> diffuse directly. Their rows still go through
+                # the renderer so the batch stays uniform; every synthetic output
+                # is replaced for them below.
+                paired_rows = None
+                if "paired_gt" in sample and bool(sample["paired_gt"].any()):
+                    paired_cfg = self.config.get("PAIRED_TARGETS", {}) or {}
+                    paired_rows = sample["paired_gt"].to(self.device).view(-1, 1, 1, 1)
+                    paired_rgb = sample["raw"].to(self.device, non_blocking=True)
+                    (
+                        paired_clean,
+                        paired_target,
+                        paired_hole,
+                        paired_valid,
+                    ) = paired_specular_targets(
+                        paired_rgb,
+                        sample["diffuse"].to(self.device, non_blocking=True),
+                        float(self.config.get("INPAINT_MASK_THRESHOLD", 0.2)),
+                        int(self.config.get("INPAINT_MASK_DILATION", 3)),
+                        min_diffuse_ratio=float(
+                            paired_cfg.get("MIN_DIFFUSE_RATIO", 0.35)
+                        ),
+                        min_residual=float(paired_cfg.get("MIN_RESIDUAL", 0.05)),
+                        non_diffuse_dilation=int(
+                            paired_cfg.get("NON_DIFFUSE_DILATION", 5)
+                        ),
+                    )
+                    # Clean image for every consumer below: renderer input,
+                    # teacher tokens and the diffuse ground truth.
+                    sample["diffuse"] = torch.where(
+                        paired_rows,
+                        paired_clean,
+                        sample["diffuse"].to(self.device, non_blocking=True),
+                    )
 
                 random_light_pos = self.add_highlights.sample_light_source(
                     dist_to_camera=self.config.LIGHT_DISTANCE_RANGE,
@@ -986,37 +1147,56 @@ class Engine:
                 dataset_highlights_soft_mask = highlight_result[
                     "dataset_highlights_soft_mask"
                 ]
-                synthetic_highlights_soft_mask = highlight_result["highlight"]
 
                 ### SUPERVISION MASKS: Control which pixels and patches provide supervision
-                # 1 if pixel provides supervision, 0 if not
+                # 1 if pixel provides supervision, 0 if not. This already excludes
+                # the dilated dataset-highlight region, which has no clean teacher.
                 pixel_supervision_mask = highlight_result["pixel_supervision_mask"]
 
-                # 1 if patch provides supervision and is to be included in the loss computation, 0 if to be excluded
-                patch_supervision_mask = pixel_mask_to_patch_mask(
+                ### HOLE MASKS: Control which pixels and patches are to be inpainted.
+                # With unpaired RGB photos, the new recipe repairs known
+                # synthetic corruption only. Existing brightness detections
+                # remain excluded from teacher losses; legacy recipes can opt
+                # into also opening holes there.
+                clean_rgb = sample["diffuse"].to(self.device, non_blocking=True)
+                highlighted_rgb = highlight_result["rgb_highlighted"]
+                inpaint_threshold = float(
+                    self.config.get("INPAINT_MASK_THRESHOLD", 0.2)
+                )
+                highlight_target, pixel_inpaint_mask = specular_inpaint_targets(
+                    clean_rgb,
+                    highlighted_rgb,
                     dataset_highlights_soft_mask,
-                    patch_size=16,
-                    threshold=self.config.DATASET_HIGHLIGHT_SUPERVISION_THRESHOLD,
-                    invert=True,
+                    pixel_supervision_mask,
+                    inpaint_threshold,
+                    synthetic_highlight=highlight_result["highlight"],
+                    dilation=int(self.config.get("INPAINT_MASK_DILATION", 3)),
+                    synthetic_score_mode=str(
+                        self.config.get("SYNTHETIC_MASK_SCORE", "renderer")
+                    ),
+                    include_dataset_highlights=bool(
+                        self.config.get("TRAIN_DATASET_HIGHLIGHTS_AS_HOLES", True)
+                    ),
                 )
-
-                ### HOLE MASKS: Control which pixels and patches are to be inpainted
-                pixel_inpaint_soft_mask = torch.clamp(
-                    synthetic_highlights_soft_mask + dataset_highlights_soft_mask,
-                    0,
-                    1,
-                )
-                # 1 if the pixel needs to be inpainted, 0 if not
-                pixel_inpaint_mask = (
-                    pixel_inpaint_soft_mask
-                    > self.config.DATASET_HIGHLIGHT_SUPERVISION_THRESHOLD
-                ).bool()
-                # 1 if the patch needs to be inpainted, 0 if not
-                patch_inpaint_mask = pixel_mask_to_patch_mask(
+                if paired_rows is not None:
+                    highlighted_rgb = torch.where(
+                        paired_rows, paired_rgb, highlighted_rgb
+                    )
+                    highlight_target = torch.where(
+                        paired_rows, paired_target, highlight_target
+                    )
+                    pixel_inpaint_mask = torch.where(
+                        paired_rows, paired_hole, pixel_inpaint_mask
+                    )
+                    pixel_supervision_mask = torch.where(
+                        paired_rows,
+                        paired_valid.to(pixel_supervision_mask.dtype),
+                        pixel_supervision_mask,
+                    )
+                patch_inpaint_mask, patch_supervision_mask = patch_masks(
                     pixel_inpaint_mask,
-                    patch_size=16,
-                    threshold=self.config.DATASET_HIGHLIGHT_SUPERVISION_THRESHOLD,
-                    invert=False,
+                    pixel_supervision_mask,
+                    patch_size=self._unwrap_model().patch_size,
                 )
 
                 # Token inpainter ground truth: run with unwrapped model under no_grad so that
@@ -1038,8 +1218,50 @@ class Engine:
                     diffuse_teacher_tokens
                 )
 
+                ### DATASET HIGHLIGHTS: real highlights already in the photo.
+                # The detector, trained on physically rendered synthetic lobes,
+                # reads the CLEAN image (teacher tokens are already computed).
+                # Where it fires, the photo's own pixels are not a diffuse
+                # target: those pixels leave every supervised loss and, when
+                # compact, become repair holes with only a ring-relative
+                # brightness bound (the fill must not be brighter than its
+                # surroundings, so "white" is never taught).
+                dataset_hole = None
+                ds_cfg = self.config.get("DATASET_HIGHLIGHT_PSEUDO", {}) or {}
+                if ds_cfg.get("ENABLED", False):
+                    dataset_hole, ds_unsupervised = self._pseudo_dataset_highlights(
+                        diffuse_teacher_tokens, clean_rgb, ds_cfg, paired_rows
+                    )
+                    pixel_supervision_mask = pixel_supervision_mask * (
+                        ~ds_unsupervised
+                    ).to(pixel_supervision_mask.dtype)
+                    pixel_inpaint_mask = pixel_inpaint_mask | dataset_hole
+                    patch_inpaint_mask, patch_supervision_mask = patch_masks(
+                        pixel_inpaint_mask,
+                        pixel_supervision_mask,
+                        patch_size=self._unwrap_model().patch_size,
+                    )
+
+                ### UNMIX targets: the linear radiance the renderer added, and
+                # the region where the clean image differs at all from the
+                # input (the full falloff, not only the thresholded hole).
+                radiance_target = None
+                repair_region = None
+                unmix_cfg = self.config.MODEL.get("UNMIX", {}) or {}
+                if unmix_cfg.get("ENABLED", False):
+                    radiance_target = (
+                        srgb_to_linear(highlighted_rgb) - srgb_to_linear(clean_rgb)
+                    ).clamp(0, 1)
+                    change = (highlighted_rgb - clean_rgb).abs().amax(1, keepdim=True)
+                    region = inpaint_pixel_mask(
+                        change,
+                        float(unmix_cfg.get("REGION_THRESHOLD", 0.01)),
+                        int(unmix_cfg.get("REGION_DILATION", 9)),
+                    )
+                    repair_region = region | pixel_inpaint_mask
+
                 ### Constructing ground truth dict
-                rgb_highlighted = highlight_result["rgb_highlighted"]
+                rgb_highlighted = highlighted_rgb
 
                 if "specular" in sample:
                     specular = sample["specular"].to(self.device, non_blocking=True)
@@ -1053,9 +1275,14 @@ class Engine:
                     "diffuse": diffuse,  # Contains real highlights, but masked during loss
                     "rgb_highlighted": rgb_highlighted,
                     "specular": specular,
-                    "highlight": pixel_inpaint_soft_mask,
+                    "highlight": highlight_target,
                     "tokens_teacher": diffuse_teacher_tokens,
                 }
+                if radiance_target is not None:
+                    gt_decomposition["radiance_target"] = radiance_target
+                    gt_decomposition["repair_region"] = repair_region
+                if dataset_hole is not None:
+                    gt_decomposition["dataset_hole"] = dataset_hole
                 del sample  # Clean up. All necessary data is already on GPU.
 
                 # Log memory usage before forward pass if monitoring
@@ -1073,11 +1300,18 @@ class Engine:
                     "inpaint_feed_raw_mask": self.config.get(
                         "INPAINT_FEED_RAW_MASK", False
                     ),
+                    "inpaint_soft_composite": bool(
+                        self.config.get("INPAINT_SOFT_COMPOSITE", False)
+                    ),
+                    "inpaint_composite_feather": int(
+                        self.config.get("INPAINT_COMPOSITE_FEATHER", 0) or 0
+                    ),
                 }
                 if is_training and self.config.get(
                     "TRAIN_INPAINT_MASK_OVERRIDE", False
                 ):
-                    # Train repair modules on the synthetic hole that has clean RGB supervision.
+                    # Already thresholded/dilated. Preserve the full repair hole;
+                    # loss masks independently exclude unknown dataset targets.
                     model_input["inpaint_mask_override"] = pixel_inpaint_mask
                 # if self._distribute == "dp":
                 #     pred_decomposition = self.model(
@@ -1092,6 +1326,18 @@ class Engine:
                 # Losses and metrics are always computed in fp32.
                 pred_decomposition = engine_helpers.cast_floating_outputs(
                     pred_decomposition
+                )
+                # Training uses a GT override for the inpainter. Measure the
+                # actual highlight-head prediction independently in all phases.
+                predicted_hole = inpaint_pixel_mask(
+                    pred_decomposition["highlight"].detach(),
+                    float(self.config.INPAINT_MASK_THRESHOLD),
+                    int(self.config.INPAINT_MASK_DILATION),
+                )
+                predicted_patch, _ = patch_masks(
+                    predicted_hole,
+                    pixel_supervision_mask,
+                    patch_size=self._unwrap_model().patch_size,
                 )
 
                 ### COMPUTE LOSS FUNCTION
@@ -1168,6 +1414,41 @@ class Engine:
                 # Update metrics dataframe
                 metrics = {
                     "Loss": loss_value.item(),
+                    "Masks/inpaint_pixel_fraction": pixel_inpaint_mask.float()
+                    .mean()
+                    .item(),
+                    "Masks/inpaint_patch_fraction": patch_inpaint_mask.float()
+                    .mean()
+                    .item(),
+                    "Masks/predicted_pixel_fraction": (
+                        predicted_hole.float().mean().item()
+                        if predicted_hole is not None
+                        else float("nan")
+                    ),
+                    "Masks/predicted_patch_fraction": (
+                        predicted_patch.float().mean().item()
+                        if predicted_patch is not None
+                        else float("nan")
+                    ),
+                    "Masks/predicted_precision": (
+                        (predicted_hole & pixel_inpaint_mask).float().sum()
+                        / predicted_hole.float().sum().clamp_min(1)
+                    ).item(),
+                    "Masks/predicted_recall": (
+                        (predicted_hole & pixel_inpaint_mask).float().sum()
+                        / pixel_inpaint_mask.float().sum().clamp_min(1)
+                    ).item(),
+                    "Masks/valid_teacher_patch_fraction": (
+                        patch_inpaint_mask & patch_supervision_mask
+                    )
+                    .float()
+                    .mean()
+                    .item(),
+                    "Masks/valid_teacher_pixel_fraction": (
+                        pixel_inpaint_mask.float() * pixel_supervision_mask.float()
+                    )
+                    .mean()
+                    .item(),
                     "HyperParameters/LR": self.optimizer.param_groups[0]["lr"],
                     "HyperParameters/HighlightCurriculum": curriculum_progress(
                         self.config, self.step["epoch"]
@@ -1235,8 +1516,11 @@ class Engine:
                         step=step,
                     )
 
-                # Image logging to wandb - with aggressive cleanup after
-                if log_images_this_batch and self.wandb:
+                # Image logging to wandb and MLCP - with aggressive cleanup after
+                track_images = self.wandb or (
+                    self._is_main_process() and self.mlcp.run is not None
+                )
+                if log_images_this_batch and track_images:
                     gt_data = {
                         "rgb": gt_decomposition["rgb_highlighted"].cpu(),
                     }
@@ -1268,6 +1552,7 @@ class Engine:
                         batch_idx=batch_idx,
                         phase=phase,
                         test_idx=test_idx if phase == "Test" else None,
+                        mobile_friendly=True,
                     )
                     if images:
                         images_logged = True
@@ -1527,6 +1812,7 @@ class Engine:
         phase: str = None,
         test_idx: Optional[int] = None,
         also_save_individual_images: bool = False,
+        mobile_friendly: bool = False,
     ):
         """
         Creates visualization images for polarization-based reflection removal training.
@@ -1558,6 +1844,7 @@ class Engine:
             phase=phase,
             test_idx=test_idx,
             also_save_individual_images=also_save_individual_images,
+            mobile_friendly=mobile_friendly,
         )
 
     def reinstantiate_model_from_checkpoint(self, checkpoint_path=None):
@@ -2060,17 +2347,33 @@ class Engine:
         phase: str = None,
         test_idx: Optional[int] = None,
     ):
-        """Add image to viz dict and log to wandb with phase/test_idx prefixing."""
-        engine_helpers.add_image_safely(
-            viz_dict,
-            key,
-            tensor,
-            caption,
-            batch_idx,
-            phase,
-            test_idx,
-            self.metrics["Test"] if "Test" in self.metrics else None,
-        )
+        """Add image to viz dict and log to wandb and MLCP."""
+        if key.endswith("Comparison_panel") and self._is_main_process():
+            log_key = key
+            if isinstance(phase, str) and not key.startswith(
+                ("Training/", "Validation/", "Test/")
+            ):
+                if phase == "Test" and test_idx is not None:
+                    log_key = f"Test/test_idx_{test_idx}/{key}"
+                else:
+                    log_key = f"{phase}/{key}"
+            self.mlcp.log_image(
+                log_key,
+                tensor,
+                step=getattr(self, "_log_step", None),
+                caption=caption,
+            )
+        if self.wandb:
+            engine_helpers.add_image_safely(
+                viz_dict,
+                key,
+                tensor,
+                caption,
+                batch_idx,
+                phase,
+                test_idx,
+                self.metrics["Test"] if "Test" in self.metrics else None,
+            )
 
     def _load_and_increment_test_index(self) -> int:
         """Load current test index from RUN_DIR and increment it for next test.

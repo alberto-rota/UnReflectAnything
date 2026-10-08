@@ -1,0 +1,24 @@
+# Historical TOP information flow, but with the matched modern supervision
+# and rendering of ablate_top_mat_common.yaml. This is NOT the 2025 TOP run.
+BASE_CONFIG: ablate_top_mat_common.yaml
+
+parameters:
+  NOTES:
+    value: "matched ablation TOP-observed Prior 448px COCO seed2026"
+  MODEL:
+    value:
+      TOKEN_INPAINTER:
+        TOKEN_INPAINTER_CLASS: TokenInpainter_Prior
+        DEPTH: 6
+        HEADS: 16
+        DROP: 0.0
+        USE_POSITIONAL_ENCODING: True
+        USE_FINAL_NORM: True
+        USE_LOCAL_PRIOR: True
+        LOCAL_PRIOR_WEIGHT: 0.5
+        LOCAL_PRIOR_KERNEL: 5
+        SEED_NOISE_STD: 0.001
+        USE_LAYER_EMBEDDING: False
+        PREDICT_PRIOR_RESIDUAL: False
+  INPAINT_FEED_RAW_MASK:
+    value: False  # TOP passed the inverted hole to Prior: observed hole is visible internally.

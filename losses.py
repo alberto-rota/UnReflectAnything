@@ -7,6 +7,7 @@ loss terms for training the reflection removal and highlight inpainting model.
 
 import torch
 import torch.nn as nn
+import torch.nn.functional as F
 from loss_utils import (
     SSIMLoss,
     MaskedL1Loss,
@@ -14,6 +15,7 @@ from loss_utils import (
     HighlightRegressionLoss,
     TokenInpaintLoss,
     DiffuseHighlightPenaltyLoss,
+    highlight_false_positive_hinge,
     reconstruct_image_from_components,
     _total_variation,
     dark_region_consistency_loss,
@@ -119,6 +121,20 @@ class UnReflectLoss(nn.Module):
         weight_diffuse_inhole: float = 0.0,  # L1+SSIM on synthetic hole ∩ supervised pixels
         weight_diffuse_grad_inhole: float = 0.0,  # RGB finite-difference loss inside clean holes
         token_layer_weights=None,  # per-layer weights for the token-inpaint loss (None = uniform)
+        # Highlight scores above the inpaint threshold, outside the GT hole.
+        weight_highlight_false_positive: float = 0.0,
+        highlight_fp_threshold: float = 0.2,
+        highlight_fp_dilation: int = 3,
+        hlreg_use_logits_bce: bool = False,
+        hlreg_mask_dataset_highlights: bool = False,
+        # Unmix-then-inpaint recipe (all need the UNMIX ground-truth maps).
+        weight_radiance: float = 0.0,  # L1 on predicted linear radiance
+        weight_unmix: float = 0.0,  # L1 of srgb(lin(x) - r) vs clean
+        weight_diffuse_region: float = 0.0,  # L1+SSIM of the composite on the repair region
+        weight_diffuse_grad_region: float = 0.0,  # Gradient L1 on the repair region
+        weight_dataset_hole_brightness: float = 0.0,  # Ring-relative bound in dataset holes
+        dataset_hole_margin: float = 0.05,
+        dataset_hole_ring: int = 17,
         **kwargs,
     ):
         super().__init__()
@@ -152,6 +168,22 @@ class UnReflectLoss(nn.Module):
         # v2 hole-focused diffuse loss
         self.weight_diffuse_inhole = float(weight_diffuse_inhole or 0.0)
         self.weight_diffuse_grad_inhole = float(weight_diffuse_grad_inhole or 0.0)
+        self.weight_highlight_false_positive = float(
+            weight_highlight_false_positive or 0.0
+        )
+        self.highlight_fp_threshold = float(highlight_fp_threshold)
+        self.highlight_fp_dilation = int(highlight_fp_dilation)
+        self.hlreg_use_logits_bce = bool(hlreg_use_logits_bce)
+        self.hlreg_mask_dataset_highlights = bool(hlreg_mask_dataset_highlights)
+        self.weight_radiance = float(weight_radiance or 0.0)
+        self.weight_unmix = float(weight_unmix or 0.0)
+        self.weight_diffuse_region = float(weight_diffuse_region or 0.0)
+        self.weight_diffuse_grad_region = float(weight_diffuse_grad_region or 0.0)
+        self.weight_dataset_hole_brightness = float(
+            weight_dataset_hole_brightness or 0.0
+        )
+        self.dataset_hole_margin = float(dataset_hole_margin)
+        self.dataset_hole_ring = int(dataset_hole_ring)
 
         # Component weights dictionary for easy access
         self.component_weights = {
@@ -271,10 +303,47 @@ class UnReflectLoss(nn.Module):
             if comp_name.lower() == "highlight":
                 pred_h = pred_comp.clamp(0, 1)
                 gt_h = gt_comp.clamp(0, 1)
-                hl_loss = self.highlight_regression_loss(
-                    pred_h, gt_h
-                )  # <--- Mask = None
+                valid_h = (
+                    pixel_supervision_mask.float()
+                    if self.hlreg_mask_dataset_highlights
+                    else torch.ones_like(gt_h)
+                )
+                if self.hlreg_use_logits_bce:
+                    if "highlight_logits" not in prediction:
+                        raise ValueError(
+                            "HLREG_USE_LOGITS_BCE requires highlight_logits"
+                        )
+                    logits = prediction["highlight_logits"].float()
+                    bce = F.binary_cross_entropy_with_logits(
+                        logits, gt_h.float(), reduction="none"
+                    )
+                    hl_loss = (bce * valid_h).sum() / valid_h.sum().clamp_min(1)
+                    if self.highlight_regression_loss.w_dice > 0:
+                        hl_loss = hl_loss + self.highlight_regression_loss.w_dice * (
+                            self.highlight_regression_loss.l_dice(
+                                pred_h * valid_h, gt_h * valid_h
+                            )
+                        )
+                else:
+                    hl_loss = self.highlight_regression_loss(
+                        pred_h * valid_h, gt_h * valid_h
+                    )
                 losses["HighlightRegression"] = hl_loss
+                if self.weight_highlight_false_positive > 0:
+                    # Protect the detection target, not only the clean-teacher
+                    # hole. A real specular core has no teacher token, but
+                    # inference must still be allowed to open it. A score above
+                    # the cutoff anywhere else replaces a token the token loss
+                    # never sees, and the frozen decoder paints that token gray.
+                    allowed = gt_h > self.highlight_fp_threshold  # [B, 1, H, W]
+                    losses["HighlightFalsePositive"] = highlight_false_positive_hinge(
+                        pred_h,
+                        allowed,
+                        threshold=self.highlight_fp_threshold,
+                        dilation=self.highlight_fp_dilation,
+                    )
+                else:
+                    losses["HighlightFalsePositive"] = pred_h.new_zeros(())
                 continue
 
             # Diffuse/specular: supervise RGB channels ONLY on pixel_supervision_mask
@@ -342,6 +411,10 @@ class UnReflectLoss(nn.Module):
             losses["DiffuseGradInHole"] = horizontal + vertical
         else:
             losses["DiffuseGradInHole"] = torch.zeros(())
+
+        self._unmix_losses(
+            losses, prediction, ground_truth, pixel_supervision_mask
+        )
 
         # ====================================================================
         # Image reconstruction loss
@@ -509,9 +582,117 @@ class UnReflectLoss(nn.Module):
         total = total + self.weight_ring_consistency * losses["RingConsistency"]
         total = total + self.weight_diffuse_inhole * losses["DiffuseInHole"]
         total = total + self.weight_diffuse_grad_inhole * losses["DiffuseGradInHole"]
+        if self.weight_highlight_false_positive > 0:
+            total = total + self.weight_highlight_false_positive * losses.get(
+                "HighlightFalsePositive", 0.0
+            )
+        total = total + self.weight_radiance * losses["Radiance"]
+        total = total + self.weight_unmix * losses["Unmix"]
+        total = total + self.weight_diffuse_region * losses["DiffuseRegion"]
+        total = total + self.weight_diffuse_grad_region * losses["DiffuseGradRegion"]
+        total = (
+            total
+            + self.weight_dataset_hole_brightness * losses["DatasetHoleBrightness"]
+        )
 
         losses["total"] = total
         return losses
+
+    def _masked_grad_l1(self, pred, gt, mask):
+        """L1 between horizontal/vertical finite differences inside ``mask``."""
+        horizontal = self.masked_l1_loss(
+            pred[..., :, 1:] - pred[..., :, :-1],
+            gt[..., :, 1:] - gt[..., :, :-1],
+            mask[..., :, 1:] * mask[..., :, :-1],
+        )
+        vertical = self.masked_l1_loss(
+            pred[..., 1:, :] - pred[..., :-1, :],
+            gt[..., 1:, :] - gt[..., :-1, :],
+            mask[..., 1:, :] * mask[..., :-1, :],
+        )
+        return horizontal + vertical
+
+    def _unmix_losses(self, losses, prediction, ground_truth, pixel_supervision_mask):
+        """Losses of the unmix-then-inpaint recipe; zeros when its maps are absent.
+
+        Radiance/Unmix train the subtractive path on every supervised pixel.
+        DiffuseRegion/DiffuseGradRegion grade the final composite on the whole
+        region the highlight touched (falloff included), so a seam or a
+        texture change anywhere in it costs loss. DatasetHoleBrightness bounds
+        a repair of a real highlight, which has no clean target, by the
+        brightness of its own surroundings.
+        """
+        zero = pixel_supervision_mask.new_zeros((), dtype=torch.float32)
+        for key in (
+            "Radiance",
+            "Unmix",
+            "DiffuseRegion",
+            "DiffuseGradRegion",
+            "DatasetHoleBrightness",
+            "DatasetHoleFrac",
+        ):
+            losses[key] = zero
+        valid = pixel_supervision_mask.float()
+        if "radiance" in prediction and "radiance_target" in ground_truth:
+            losses["Radiance"] = self.masked_l1_loss(
+                prediction["radiance"], ground_truth["radiance_target"], valid
+            )
+        if "diffuse_unmixed" in prediction and "diffuse" in ground_truth:
+            # Clipped pixels belong to the inpainting path.
+            unclipped = valid * (1.0 - prediction["inpaint_weight"].detach())
+            losses["Unmix"] = self.masked_l1_loss(
+                prediction["diffuse_unmixed"], ground_truth["diffuse"][:, :3], unclipped
+            )
+        if "repair_region" in ground_truth and "diffuse" in prediction:
+            region = ground_truth["repair_region"].float() * valid
+            if region.sum() > 0:
+                pred_rgb = prediction["diffuse"][:, :3]
+                gt_rgb = ground_truth["diffuse"][:, :3]
+                losses["DiffuseRegion"] = self.masked_l1_loss(
+                    pred_rgb, gt_rgb, region
+                ) + (1.0 - self.masked_ssim_loss(pred_rgb, gt_rgb, region))
+                losses["DiffuseGradRegion"] = self._masked_grad_l1(
+                    pred_rgb, gt_rgb, region
+                )
+        if "dataset_hole" in ground_truth and "diffuse" in prediction:
+            hole = ground_truth["dataset_hole"].float()
+            losses["DatasetHoleFrac"] = hole.mean().detach()
+            if hole.sum() > 0:
+                losses["DatasetHoleBrightness"] = self._ring_brightness_hinge(
+                    prediction["diffuse"][:, :3],
+                    ground_truth["rgb_highlighted"],
+                    hole,
+                )
+        return losses
+
+    def _ring_brightness_hinge(self, pred, source, hole):
+        """Penalize a repair brighter than the 90th-percentile luma of its ring.
+
+        Args:
+            pred: [B, 3, H, W] composite diffuse.
+            source: [B, 3, H, W] network input, read only in the ring.
+            hole: [B, 1, H, W] float dataset-highlight hole.
+
+        Returns:
+            Scalar mean hinge over hole pixels.
+        """
+        k = self.dataset_hole_ring | 1
+        ring = (F.max_pool2d(hole, k, 1, k // 2) - hole).clamp(0, 1)  # [B, 1, H, W]
+        weights = pred.new_tensor([0.299, 0.587, 0.114]).view(1, 3, 1, 1)
+        pred_luma = (pred * weights).sum(1, keepdim=True)
+        source_luma = (source * weights).sum(1, keepdim=True)
+        terms = []
+        for b in range(pred.shape[0]):
+            inside = hole[b] > 0.5
+            around = ring[b] > 0.5
+            if not bool(inside.any()) or not bool(around.any()):
+                continue
+            bound = torch.quantile(source_luma[b][around].float(), 0.9).detach()
+            excess = (pred_luma[b][inside] - bound - self.dataset_hole_margin).relu()
+            terms.append(excess.mean())
+        if not terms:
+            return pred.new_zeros(())
+        return torch.stack(terms).mean()
 
     def reconstruct_image(self, prediction, mask=None):
         """

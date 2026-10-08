@@ -82,8 +82,8 @@ def inference(
     config: Optional[Union[str, PathLike, Path, dict]] = None,
     device: Optional[str] = None,
     batch_size: int = 4,
-    threshold: float = 0.3,
-    dilation: int = 40,
+    threshold: float = 0.2,
+    dilation: int = 3,
     resize_output: bool = True,
     verbose: bool = False,
     model: Optional[Any] = None,
@@ -113,9 +113,9 @@ def inference(
         device: Target device: ``"cuda"`` / ``"gpu"`` or ``"cpu"``.  If ``None``,
             auto-detected (CUDA if available, else CPU).  Ignored when *model* is provided.
         batch_size: Images per forward pass when processing directories.
-        threshold: Highlight-mask threshold passed to the model (default 0.3).
+        threshold: Highlight-mask threshold passed to the model (default 0.2).
         dilation: Highlight-mask dilation in pixels passed to the model
-            (default 40).
+            (default 3, the training recipe).
         resize_output: Resize saved images back to original dimensions.
         verbose: Print progress information.
         model: Pre-built ``UnReflectModel`` instance.  When provided the
@@ -246,8 +246,8 @@ def _inference_tensor(
     weights_path: Optional[Union[str, Path]] = None,
     config: Optional[Union[str, Path, dict]] = None,
     device: str = "cuda",
-    threshold: float = 0.3,
-    dilation: int = 40,
+    threshold: float = 0.2,
+    dilation: int = 3,
     verbose: bool = False,
     composite: bool = False,
     mode: str = "feedforward",
@@ -300,8 +300,8 @@ def _inference_files_return_tensors(
     config: Optional[Union[str, Path, dict]] = None,
     device: str = "cuda",
     batch_size: int = 4,
-    threshold: float = 0.3,
-    dilation: int = 40,
+    threshold: float = 0.2,
+    dilation: int = 3,
     resize_output: bool = True,
     verbose: bool = False,
     composite: bool = False,
@@ -378,8 +378,8 @@ def _inference_files_save(
     input_path: Path,
     output_path: Path,
     batch_size: int = 4,
-    threshold: float = 0.3,
-    dilation: int = 40,
+    threshold: float = 0.2,
+    dilation: int = 3,
     resize_output: bool = True,
     verbose: bool = False,
     show_progress: bool = False,
@@ -595,7 +595,7 @@ def parse_cli():
     brightness_threshold = float(
         raw_options.get(
             "threshold",
-            raw_options.get("brightness_threshold", 0.3),
+            raw_options.get("brightness_threshold", 0.2),
         )
     )
     if not (0.0 <= brightness_threshold <= 1.0):
@@ -604,7 +604,7 @@ def parse_cli():
     inpaint_mask_dilation = int(
         raw_options.get(
             "dilation",
-            raw_options.get("inpaint_mask_dilation", 40),
+            raw_options.get("inpaint_mask_dilation", 3),
         )
     )
 

@@ -7,6 +7,8 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 from transformers import AutoImageProcessor, AutoModel
+from utilities.masking import inpaint_pixel_mask
+from utilities.specular_rendering import linear_to_srgb, srgb_to_linear
 
 
 # Optional logging: only imports logger when a log is emitted (avoids pulling in
@@ -626,7 +628,8 @@ class DPT_Decoder(nn.Module):
     def forward(
         self,
         hidden_states: List[torch.Tensor],
-    ) -> torch.Tensor:
+        return_logits: bool = False,
+    ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
         """
         Forward pass through DPT decoder.
 
@@ -692,7 +695,13 @@ class DPT_Decoder(nn.Module):
         )  # [B, 256, 192, 192]
 
         # Apply RGB head
-        rgb_output = self.rgb_head(fused)  # [B, 3, 384, 384]
+        if return_logits:
+            # The highlight head needs a stable BCE gradient even when its
+            # sigmoid has saturated to zero. The normal RGB path is unchanged.
+            logits = self.rgb_head[:-1](fused)
+            rgb_output = self.rgb_head[-1](logits)
+        else:
+            rgb_output = self.rgb_head(fused)  # [B, 3, 384, 384]
 
         # Resize to original input size if needed
         if self.config["output_image_size"] or (
@@ -705,8 +714,12 @@ class DPT_Decoder(nn.Module):
             rgb_output = F.interpolate(
                 rgb_output, size=target_size, mode="bilinear", align_corners=True
             )
+            if return_logits:
+                logits = F.interpolate(
+                    logits, size=target_size, mode="bilinear", align_corners=True
+                )
 
-        return rgb_output
+        return (rgb_output, logits) if return_logits else rgb_output
 
 
 class MaskLocalRefiner(nn.Module):
@@ -744,6 +757,67 @@ class MaskLocalRefiner(nn.Module):
         return torch.tanh(self.head(features)) * self.residual_scale
 
 
+class MaskMultiScaleRefiner(nn.Module):
+    def __init__(
+        self, channels: int = 48, depth: int = 4, residual_scale: float = 0.25
+    ):
+        super().__init__()
+        self.residual_scale = float(residual_scale)
+        self.stem = nn.Sequential(nn.Conv2d(7, channels, 3, padding=1), nn.GELU())
+        self.down1 = nn.Sequential(
+            nn.Conv2d(channels, channels * 2, 3, stride=2, padding=1), nn.GELU()
+        )
+        self.down2 = nn.Sequential(
+            nn.Conv2d(channels * 2, channels * 4, 3, stride=2, padding=1),
+            nn.GELU(),
+        )
+        self.context = nn.ModuleList(
+            [
+                nn.Sequential(
+                    nn.Conv2d(
+                        channels * 4,
+                        channels * 4,
+                        3,
+                        padding=1 if i % 2 == 0 else 2,
+                        dilation=1 if i % 2 == 0 else 2,
+                    ),
+                    nn.GELU(),
+                    nn.Conv2d(channels * 4, channels * 4, 3, padding=1),
+                )
+                for i in range(depth)
+            ]
+        )
+        self.up1 = nn.Sequential(
+            nn.Conv2d(channels * 6, channels * 2, 3, padding=1), nn.GELU()
+        )
+        self.up0 = nn.Sequential(
+            nn.Conv2d(channels * 3, channels, 3, padding=1), nn.GELU()
+        )
+        self.head = nn.Conv2d(channels, 3, 3, padding=1)
+        nn.init.zeros_(self.head.weight)
+        nn.init.zeros_(self.head.bias)
+
+    def forward(
+        self, source_rgb: torch.Tensor, coarse_diffuse: torch.Tensor, mask: torch.Tensor
+    ) -> torch.Tensor:
+        visible_rgb = source_rgb * (1.0 - mask)
+        fine = self.stem(torch.cat([visible_rgb, coarse_diffuse, mask], dim=1))
+        mid = self.down1(fine)
+        context = self.down2(mid)
+        for block in self.context:
+            context = context + block(context)
+        context = F.interpolate(
+            context, size=mid.shape[-2:], mode="bilinear", align_corners=False
+        )
+        mid = self.up1(torch.cat([context, mid], dim=1))
+        mid = F.interpolate(
+            mid, size=fine.shape[-2:], mode="bilinear", align_corners=False
+        )
+        fine = self.up0(torch.cat([mid, fine], dim=1))
+        return torch.tanh(self.head(fine)) * self.residual_scale
+
+
+# Deprecated - Now always works with a Token Inpainter
 class UnReflect_Model(nn.Module):
     """
     RGB with flexible DPT decoders.
@@ -826,52 +900,6 @@ class UnReflect_Model(nn.Module):
         self.image_size = self.dinov3.config["image_size"]
         self.patch_size = patch_size
         self.embed_dim = self.dinov3.feature_dim
-
-        # For ConvNeXt, try to detect per-stage feature dimensions from model config
-        convnext_feature_dims = None
-        if self.use_convnext:
-            # Try to get feature dimensions from ConvNeXt model config
-            if hasattr(self.dinov3.dinov3, "config"):
-                model_config = self.dinov3.dinov3.config
-                # ConvNeXt models typically have hidden_sizes in config
-                if hasattr(model_config, "hidden_sizes"):
-                    all_feature_dims = list(model_config.hidden_sizes)
-                    # Get selected layers to match feature dimensions
-                    selected_layers = self.dinov3.config.get(
-                        "return_selected_layers", None
-                    )
-                    if selected_layers is not None and len(selected_layers) > 0:
-                        # Map selected layer indices to feature dimensions
-                        # Note: hidden_sizes might include initial embedding, so we need to map correctly
-                        # For ConvNeXt, hidden_sizes typically corresponds to stage outputs
-                        # If we have more stages than selected layers, we need to map correctly
-                        if len(all_feature_dims) >= len(selected_layers):
-                            # Try to map selected layers to feature dimensions
-                            # This is a heuristic - may need adjustment based on actual model structure
-                            max_layer = max(selected_layers)
-                            if max_layer < len(all_feature_dims):
-                                # Use feature dimensions corresponding to selected layers
-                                convnext_feature_dims = [
-                                    all_feature_dims[i] for i in selected_layers
-                                ]
-                            else:
-                                # Fallback: use last N dimensions
-                                convnext_feature_dims = all_feature_dims[
-                                    -len(selected_layers) :
-                                ]
-                        else:
-                            # Not enough stages, use what we have
-                            convnext_feature_dims = all_feature_dims
-                    else:
-                        # No selected layers specified, use last 4 stages
-                        if len(all_feature_dims) >= 4:
-                            convnext_feature_dims = all_feature_dims[-4:]
-                        else:
-                            convnext_feature_dims = all_feature_dims
-                    # if convnext_feature_dims:
-                    #     _log_info(
-                    #         f"ConvNeXt feature dimensions: {convnext_feature_dims}"
-                    #     )
 
         # ---- Decoders (DPT_Decoder or DPT_Decoder_ConvNext) ----
         # Handle flexible decoder configuration with legacy support
@@ -1035,6 +1063,17 @@ class UnReflect_Model(nn.Module):
                             checkpoint_shape = value.shape
                             if model_shape == checkpoint_shape:
                                 filtered_state_dict[key] = value
+                            elif (
+                                value.ndim > 0
+                                and checkpoint_shape[0] == 1
+                                and model_shape[0] > 1
+                                and checkpoint_shape[1:] == model_shape[1:]
+                            ):
+                                # 1-channel head reused for an N-channel output
+                                # (radiance decoder seeded from highlight_decoder.pt).
+                                filtered_state_dict[key] = value.repeat(
+                                    model_shape[0], *([1] * (value.ndim - 1))
+                                )
                             else:
                                 incompatible_keys.append(
                                     f"{key}: checkpoint shape {checkpoint_shape} != model shape {model_shape}"
@@ -1272,17 +1311,6 @@ class UnReflect_Model(nn.Module):
             return tokens_list
         # For ConvNeXt, ensure features are spatial feature maps [B, C, H, W]
         # For regular DINOv3, they are tokens [B, N, C]
-        if self.use_convnext:
-            # ConvNeXt outputs might be tokens, convert to spatial if needed
-            # But if return_as_feature_maps=True, they should already be spatial
-            # Check first feature to determine format
-            if len(tokens_list[0].shape) == 3:
-                # It's tokens [B, N, C], but ConvNext decoder expects spatial
-                # This shouldn't happen if config is correct, but handle gracefully
-                _log_warning(
-                    "ConvNeXt encoder returned tokens but decoder expects spatial maps. "
-                    "Set return_as_feature_maps=True in encoder config."
-                )
 
         # 6) Decode with flexible decoder heads
         outputs = {}
@@ -1321,18 +1349,32 @@ class UnReflect_Model_TokenInpainter(UnReflect_Model):
         pixel_refiner_cfg: dict | None = None,
         suppress_sky: bool = False,
         sky_cfg: dict | None = None,
+        inpaint_composite_feather: int = 0,
+        unmix_cfg: dict | None = None,
         **kwargs,
     ):
         super().__init__(
             dinov3=dinov3, decoders=decoders, patch_size=patch_size, **kwargs
         )
+        # Unmix-then-inpaint composite (needs a "radiance" decoder). Faint
+        # highlights are subtracted in linear RGB, keeping the source texture;
+        # only pixels the sensor clipped take the token-inpainted repair.
+        self.unmix_cfg = dict(unmix_cfg or {})
+        if self.unmix_cfg.get("enabled", False) and "radiance" not in self.decoders:
+            raise ValueError("UNMIX requires a 'radiance' decoder in MODEL.DECODERS")
         self.detach_inpainted_tokens_for_decoder = bool(
             detach_inpainted_tokens_for_decoder
         )
         pixel_refiner_cfg = dict(pixel_refiner_cfg or {})
         self.pixel_refiner = None
         if pixel_refiner_cfg.get("enabled", False):
-            self.pixel_refiner = MaskLocalRefiner(
+            architecture = pixel_refiner_cfg.get("architecture", "local")
+            if architecture not in ("local", "multiscale"):
+                raise ValueError(f"Unknown pixel refiner architecture: {architecture}")
+            refiner_cls = (
+                MaskLocalRefiner if architecture == "local" else MaskMultiScaleRefiner
+            )
+            self.pixel_refiner = refiner_cls(
                 channels=int(pixel_refiner_cfg.get("channels", 48)),
                 depth=int(pixel_refiner_cfg.get("depth", 4)),
                 residual_scale=float(pixel_refiner_cfg.get("residual_scale", 0.25)),
@@ -1343,6 +1385,9 @@ class UnReflect_Model_TokenInpainter(UnReflect_Model):
         # dict overrides this default. `sky_cfg` overrides detect_sky_mask kwargs.
         self.suppress_sky = bool(suppress_sky)
         self.sky_cfg = dict(sky_cfg) if sky_cfg else {}
+        # Default feather (px) of the repair paste-back; a per-forward
+        # `inpaint_composite_feather` in the input dict overrides it.
+        self.inpaint_composite_feather = int(inpaint_composite_feather or 0)
         dim = self.embed_dim
         # Extract TokenInpainter class and module from config
         if token_inpainter_cfg is None:
@@ -1551,10 +1596,87 @@ class UnReflect_Model_TokenInpainter(UnReflect_Model):
         tokens_list = self.dinov3(rgb_in)["selected_hidden_states"]
         return tokens_list
 
+    def _unmix_composite(self, x, inpainted, radiance, patch_mask):
+        """Blend a subtractive highlight removal with the token-inpainted repair.
+
+        The renderer adds radiance in linear RGB before the sensor clips, so
+        ``srgb(lin(x) - r)`` recovers the diffuse exactly wherever no channel
+        clipped. The inpaint weight ``m`` is high only where that inversion
+        fails: clipped pixels, or pixels the radiance dominates (8-bit noise).
+
+        Args:
+            x: [B, 3, H, W] input in [0, 1].
+            inpainted: [B, 3, H, W] diffuse decoded from the completed tokens.
+            radiance: [B, 3, H, W] predicted linear radiance in [0, 1].
+            patch_mask: [B, 1, h, w] replaced tokens; ``inpainted`` is only a
+                repair inside them.
+
+        Returns:
+            Dict with the composite ``diffuse`` and its parts.
+        """
+        cfg = self.unmix_cfg
+        size = inpainted.shape[-2:]
+        if x.shape[-2:] != size:
+            x = F.interpolate(x, size=size, mode="bilinear", align_corners=False)
+        if radiance.shape[-2:] != size:
+            radiance = F.interpolate(
+                radiance, size=size, mode="bilinear", align_corners=False
+            )
+        x_lin = srgb_to_linear(x)
+        unmixed = linear_to_srgb((x_lin - radiance).clamp_min(0.0))
+
+        r = radiance.detach().amax(1, keepdim=True)  # [B, 1, H, W]
+        lo, hi = cfg.get("clip_range", (0.94, 0.99))
+        clipped = ((x.amax(1, keepdim=True) - lo) / max(hi - lo, 1e-6)).clamp(0, 1)
+        # A bright white surface is not lost information unless light was added.
+        clipped = clipped * (r / float(cfg.get("min_radiance", 0.05))).clamp(0, 1)
+        d_lo, d_hi = cfg.get("dominance_range", (0.85, 0.97))
+        share = r / x_lin.amax(1, keepdim=True).clamp_min(1e-4)
+        dominated = ((share - d_lo) / max(d_hi - d_lo, 1e-6)).clamp(0, 1)
+        lost = torch.maximum(clipped, dominated)
+        grow = int(cfg.get("grow", 3))
+        if grow > 0:
+            lost = F.max_pool2d(lost, 2 * grow + 1, 1, grow)
+        feather = int(cfg.get("feather", 6))
+        if feather > 0:
+            k = 2 * feather + 1
+            soft = F.avg_pool2d(lost, k, 1, feather, count_include_pad=False)
+            soft = F.avg_pool2d(soft, k, 1, feather, count_include_pad=False)
+            lost = torch.maximum(lost, soft)
+        replaced = F.interpolate(patch_mask.float(), size=size, mode="nearest")
+        weight = lost * replaced  # [B, 1, H, W] in [0, 1]
+
+        result = {
+            "diffuse_unmixed": unmixed,
+            "diffuse_inpainted": inpainted,
+            "inpaint_weight": weight,
+        }
+        if self.pixel_refiner is not None:
+            residual = self.pixel_refiner(unmixed, inpainted, weight)
+            inpainted = (inpainted + residual).clamp(0, 1)
+            result["refinement_residual"] = residual
+        result["diffuse"] = weight * inpainted + (1.0 - weight) * unmixed
+        return result
+
+    def _resolve_inpaint_dilation(self, rgb: torch.Tensor, requested) -> int:
+        """Pixel dilation applied to a predicted highlight mask.
+
+        ``None`` is the training recipe, 3 pixels. ``-1`` scales with the
+        image (``side // (patch * 4)``). At 896px that is 14, then bumped to
+        the next odd kernel, and it rewrites tokens the teacher loss never sees.
+        """
+        if requested is None:
+            resolved = 3
+        elif requested == -1:
+            resolved = int(rgb.shape[-1]) // (self.patch_size * 4)
+        else:
+            resolved = int(requested)
+        return max(1, resolved)
+
     def forward(
         self,
         model_input_dict,
-        threshold=0.3,
+        threshold=0.2,
         dilation=None,
         just_extract_tokens=False,
     ):
@@ -1562,26 +1684,24 @@ class UnReflect_Model_TokenInpainter(UnReflect_Model):
             model_input_dict, torch.Tensor
         ):  # Tensor passed directly, we put it into "rgb" key
             model_input_dict = {"rgb": model_input_dict}
-            model_input_dict["inpaint_mask_dilation"] = (
-                model_input_dict["rgb"].shape[-1] // (self.patch_size * 4)
-                if dilation in [None, -1]
-                else dilation
+            model_input_dict["inpaint_mask_dilation"] = self._resolve_inpaint_dilation(
+                model_input_dict["rgb"], dilation
             )
             model_input_dict["inpaint_mask_threshold"] = threshold
         elif isinstance(model_input_dict, dict):  # Passed a dict as input
-            # inpaint_mask_dilation: None/-1 → auto from rgb size; else dict wins over arg
+            # Dict value wins. None uses the recipe dilation of 3; -1 scales with size.
             requested_dilation = model_input_dict.get("inpaint_mask_dilation", dilation)
-            if requested_dilation in (None, -1):
-                model_input_dict["inpaint_mask_dilation"] = model_input_dict[
-                    "rgb"
-                ].shape[-1] // (self.patch_size * 4)
-            else:
-                model_input_dict["inpaint_mask_dilation"] = requested_dilation
+            model_input_dict["inpaint_mask_dilation"] = self._resolve_inpaint_dilation(
+                model_input_dict["rgb"], requested_dilation
+            )
             if "inpaint_mask_threshold" not in model_input_dict:
                 model_input_dict["inpaint_mask_threshold"] = threshold
         model_input_dict["inpaint_mask_dilation"] = int(
-            max(1, model_input_dict["inpaint_mask_dilation"])
+            model_input_dict["inpaint_mask_dilation"]
         )
+        if "inpaint_soft_composite" not in model_input_dict:
+            # Match binary-hole training and MAT's known/hole compositing.
+            model_input_dict["inpaint_soft_composite"] = False
         x = model_input_dict["rgb"]  # (B,3,H,W)
         rgb_in = self.dinov3.preprocess_image(x)
         tokens_list = self.dinov3(rgb_in)[
@@ -1594,31 +1714,51 @@ class UnReflect_Model_TokenInpainter(UnReflect_Model):
         ### FIRST: Predict soft highlight mask in image space
         if "highlight" not in self.decoders:
             raise KeyError("decoders must include a 'highlight' head for Option B.")
-        outputs["highlight"] = self.decoders["highlight"](
-            tokens_list
-        )  # (B,1,H,W) in [0,1]
+        if isinstance(self.decoders["highlight"], DPT_Decoder):
+            outputs["highlight"], outputs["highlight_logits"] = self.decoders[
+                "highlight"
+            ](tokens_list, return_logits=True)
+        else:
+            outputs["highlight"] = self.decoders["highlight"](tokens_list)
         # hl_soft = self.decoders["highlight"](tokens_list) # (B,1,H,W) in [0,1]
+        if "radiance" in self.decoders:
+            # Added linear specular radiance, read from the highlighted tokens.
+            outputs["radiance"] = self.decoders["radiance"](tokens_list)  # [B,3,H,W]
 
         ### SECOND: Construct patch-level mask - From the prediction or override from GT if provided
         # Get the initial mask (GT override if present, else from highlight prediction)
-        pixel_inpaint_mask = model_input_dict.get(
+        source_mask = model_input_dict.get(
             "inpaint_mask_override", outputs["highlight"]
         )
-
-        model_input_dict["inpaint_mask_dilation"] = (
-            model_input_dict["inpaint_mask_dilation"] + 1
-            if model_input_dict["inpaint_mask_dilation"] % 2 == 0
-            else model_input_dict["inpaint_mask_dilation"]
-        )
-        pixel_inpaint_mask = (
-            torch.nn.functional.max_pool2d(
-                pixel_inpaint_mask.float(),
+        # A boolean override is a teacher hole: replace those tokens fully.
+        # A soft prediction is gated below so a glow just above the cutoff
+        # cannot discard a valid DINO token.
+        hard_override = source_mask.dtype == torch.bool
+        threshold = float(model_input_dict["inpaint_mask_threshold"])
+        if hard_override:
+            # The caller already thresholded/dilated this complete hole.
+            # Whether a hole has a teacher is a separate loss-mask decision.
+            gate = source_mask.float()  # [B, 1, H, W] in {0, 1}
+        else:
+            model_input_dict["inpaint_mask_dilation"] = (
+                model_input_dict["inpaint_mask_dilation"] + 1
+                if model_input_dict["inpaint_mask_dilation"] % 2 == 0
+                else model_input_dict["inpaint_mask_dilation"]
+            )
+            dilated = torch.nn.functional.max_pool2d(
+                source_mask.float(),
                 kernel_size=model_input_dict["inpaint_mask_dilation"],
                 stride=1,
                 padding=model_input_dict["inpaint_mask_dilation"] // 2,
-            )
-            > model_input_dict["inpaint_mask_threshold"]
-        )
+            )  # [B, 1, H, W]
+            use_soft_gate = bool(model_input_dict.get("inpaint_soft_composite", False))
+            if use_soft_gate:
+                span = max(1.0 - threshold, 1e-6)
+                gate = ((dilated - threshold) / span).clamp(0.0, 1.0)  # [B, 1, H, W]
+            else:
+                gate = inpaint_pixel_mask(
+                    source_mask, threshold, model_input_dict["inpaint_mask_dilation"]
+                ).float()
 
         ### Sky suppression: never inpaint detected sky. Removes sky from the
         # inpaint mask so the token inpainter leaves it untouched (the highlight
@@ -1631,26 +1771,28 @@ class UnReflect_Model_TokenInpainter(UnReflect_Model):
                 model_input_dict.get("sky_cfg", getattr(self, "sky_cfg", {})) or {}
             )
             sky_mask = detect_sky_mask(x, **sky_cfg)  # (B,1,H,W) float, x in [0,1]
-            if sky_mask.shape[-2:] != pixel_inpaint_mask.shape[-2:]:
-                sky_mask = F.interpolate(
-                    sky_mask, size=pixel_inpaint_mask.shape[-2:], mode="nearest"
-                )
+            if sky_mask.shape[-2:] != gate.shape[-2:]:
+                sky_mask = F.interpolate(sky_mask, size=gate.shape[-2:], mode="nearest")
             outputs["sky_mask"] = sky_mask
-            pixel_inpaint_mask = pixel_inpaint_mask & (sky_mask <= 0.5)
+            gate = gate * (sky_mask <= 0.5).to(gate.dtype)
 
+        # Binary hole the inpainter consumes. Soft gate values in (0, 1)
+        # still count as missing so MAT does not read the corrupted token.
+        pixel_inpaint_mask = gate > 0
         outputs["highlight_mask"] = pixel_inpaint_mask.float()
-        patch_inpaint_mask = pixel_mask_to_patch_mask(
-            pixel_inpaint_mask,
-            patch_size=self.patch_size,
-            threshold=0,
-            invert=False,
-            soft="soft" in self.token_inpainter_class_name.lower(),
-        )
-
+        # One token covers the patch, so the blend weight is the strongest
+        # pixel decision inside it. [B, N]
+        gate_patch = F.max_pool2d(
+            gate, kernel_size=self.patch_size, stride=self.patch_size
+        ).flatten(1)
         if "soft" in self.token_inpainter_class_name.lower():
-            patch_inpaint_mask = feather_token_mask(
-                patch_inpaint_mask, radius_tokens=1, smoothstep=True
+            gate_patch = feather_token_mask(
+                gate_patch, radius_tokens=1, smoothstep=True
             )
+        # The highlight head is trained by its own losses. Keep the token
+        # objective from flowing back through this cutoff.
+        gate_patch = gate_patch.detach()
+        patch_inpaint_mask = gate_patch > 0  # [B, N] bool
 
         patch_grid_size = int(patch_inpaint_mask.shape[1] ** 0.5)
         outputs["patch_mask"] = patch_inpaint_mask.reshape(
@@ -1660,21 +1802,31 @@ class UnReflect_Model_TokenInpainter(UnReflect_Model):
         # outputs["patch_mask"] = pixel_inpaint_mask.int()
 
         ### THIRD: Inpaint the tokens in the mask
-        # Detect if using soft masks (float) or boolean masks
-        is_soft_mask = patch_inpaint_mask.dtype.is_floating_point
+        # Soft inpainters consume the feathered weight. Everyone else consumes
+        # a boolean hole (True = missing).
+        is_soft_mask = "soft" in self.token_inpainter_class_name.lower()
 
         completed_tokens = []  # With gradients - for token loss
         completed_tokens_detached = []  # Detached - for decoders (prevents decoder loss from affecting TokenInpainter)
         # TokenInpainter_Prior: True/1.0 = hole. Released v1 weights were trained
         # on the inverted visibility mask; keep that only when inpaint_feed_raw_mask
         # is False. Rewrite training sets INPAINT_FEED_RAW_MASK=True.
-        feed_raw_mask = bool(model_input_dict.get("inpaint_feed_raw_mask", False))
+        # Every MAT variant consumes a hole mask (True = missing), including
+        # direct inference without an explicit config dict. Only older Prior
+        # checkpoints may require the legacy inverted visibility mask.
+        is_mat = any(
+            base.__name__ == "TokenInpainter_MAT"
+            for base in type(self.token_inpaint).__mro__
+        )
+        feed_raw_mask = is_mat or bool(
+            model_input_dict.get("inpaint_feed_raw_mask", False)
+        )
         inpainted_tokens = []
         for n, T in enumerate(tokens_list):  # (B,N,C)
             if feed_raw_mask:
-                inpaint_arg = patch_inpaint_mask
+                inpaint_arg = gate_patch if is_soft_mask else patch_inpaint_mask
             elif is_soft_mask:
-                inpaint_arg = 1.0 - patch_inpaint_mask  # [B, N] float in [0,1]
+                inpaint_arg = 1.0 - gate_patch  # [B, N] float in [0,1]
             else:
                 inpaint_arg = torch.logical_not(patch_inpaint_mask)  # [B, N] bool
             if getattr(self, "_inpainter_accepts_layer_idx", False):
@@ -1683,14 +1835,11 @@ class UnReflect_Model_TokenInpainter(UnReflect_Model):
                 T_inpainted = self.token_inpaint(T, inpaint_arg)
             inpainted_tokens.append(T_inpainted)
 
-            if is_soft_mask:
-                patch_inpaint_mask_expanded = patch_inpaint_mask.unsqueeze(-1)
-                T_comp = (
-                    patch_inpaint_mask_expanded * T_inpainted
-                    + (1.0 - patch_inpaint_mask_expanded) * T
-                )
-            else:
-                T_comp = torch.where(patch_inpaint_mask.unsqueeze(-1), T_inpainted, T)
+            # gate_patch is 1 inside a teacher hole and 0 outside it.
+            # On a soft prediction it is the excess over the threshold,
+            # so a 0.25 glow keeps almost all of the original token.
+            blend = gate_patch.unsqueeze(-1).to(T.dtype)  # [B, N, 1]
+            T_comp = blend * T_inpainted + (1.0 - blend) * T
 
             completed_tokens.append(T_comp)
             completed_tokens_detached.append(T_comp.detach())
@@ -1708,11 +1857,17 @@ class UnReflect_Model_TokenInpainter(UnReflect_Model):
             else completed_tokens
         )
         for name, dec in self.decoders.items():
-            if name == "highlight":
+            if name in ("highlight", "radiance"):
                 continue
             outputs[name] = dec(decoder_input_tokens)
 
-        if self.pixel_refiner is not None and "diffuse" in outputs:
+        if self.unmix_cfg.get("enabled", False) and "diffuse" in outputs:
+            outputs.update(
+                self._unmix_composite(
+                    x, outputs["diffuse"], outputs["radiance"], outputs["patch_mask"]
+                )
+            )
+        elif self.pixel_refiner is not None and "diffuse" in outputs:
             coarse_diffuse = outputs["diffuse"]
             mask = outputs["highlight_mask"]
             residual = self.pixel_refiner(x, coarse_diffuse, mask)
@@ -1721,5 +1876,43 @@ class UnReflect_Model_TokenInpainter(UnReflect_Model):
             outputs["diffuse_base"] = coarse_diffuse
             outputs["refinement_residual"] = residual
             outputs["diffuse"] = refined_diffuse * mask + x * (1.0 - mask)
+        elif "diffuse" in outputs:
+            # Tokens outside the hole are still the highlighted image's DINO
+            # features. Decoding them repaints unsupervised patches gray.
+            repair = gate
+            diffuse = outputs["diffuse"]
+            source = x
+            if repair.shape[-2:] != diffuse.shape[-2:]:
+                repair = F.interpolate(
+                    repair,
+                    size=diffuse.shape[-2:],
+                    mode="bilinear",
+                    align_corners=False,
+                )
+            if source.shape[-2:] != diffuse.shape[-2:]:
+                source = F.interpolate(
+                    source,
+                    size=diffuse.shape[-2:],
+                    mode="bilinear",
+                    align_corners=False,
+                )
+            # Optional feathered paste-back: the hole interior stays fully
+            # replaced; a linear ramp of `feather` px outside it blends the
+            # repair into the source, hiding the hard binary seam.
+            feather = int(
+                model_input_dict.get(
+                    "inpaint_composite_feather", self.inpaint_composite_feather
+                )
+                or 0
+            )
+            if feather > 0:
+                k = 2 * feather + 1
+                ramp = F.avg_pool2d(repair, kernel_size=k, stride=1, padding=feather,
+                                    count_include_pad=False)
+                repair = torch.maximum(repair, ramp)
+                outputs["composite_weight"] = repair
+            outputs["diffuse"] = diffuse * repair + source * (
+                1.0 - repair
+            )  # [B, 3, H, W]
 
         return outputs

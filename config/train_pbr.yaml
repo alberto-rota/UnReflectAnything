@@ -1,0 +1,51 @@
+# Fresh, physically based highlights before the training forward pass.
+BASE_CONFIG: train_top_mat.yaml
+
+parameters:
+  NOTES:
+    value: "MoGe3 + GGX finite-source specular, scene-relative lighting, linear sensor composition"
+  MOGE_MODEL:
+    value: "Ruicheng/moge-3-vitl"
+  MOGE_RESOLUTION_LEVEL:
+    value: 4
+  MOGE_REFINE_STEPS:
+    value: 1
+  MOGE_USE_FP16:
+    value: True
+  HIGHLIGHT_RENDERER:
+    value: "ggx"
+  PBR_COMPILE:
+    value: True # First call compiles each specialization; steady-state GPU path is fused.
+  LIGHT_DISTANCE_RANGE:
+    value: [0.1, 0.7]
+  LIGHT_LEFT_RIGHT_ANGLE:
+    value: [-100, 100]
+  LIGHT_ABOVE_BELOW_ANGLE:
+    value: [-70, 70]
+  PBR_HIGHLIGHTS:
+    value:
+      ROUGHNESS: [0.12, 0.4]
+      F0: 0.04
+      LIGHT_RADIUS: [0.02, 0.12] # Units of mean valid scene depth.
+      MATERIAL_VARIATION: 0.2
+      SHADOW_STEPS: 0 # Optional 6: half-resolution screen-space occlusion.
+  INTENSITY:
+    value: [0.5, 3.0] # Radiant intensity, applied once; no per-image normalization.
+  VAL_INTENSITY:
+    value: 1.5
+  LIGHT_COLOR_JITTER:
+    value: 0.08
+  VAL_LIGHT_COLOR_JITTER:
+    value: 0.08
+  NUM_LIGHTS:
+    value: [1, 2]
+  VAL_NUM_LIGHTS:
+    value: 1
+  HIGHLIGHT_BLOOM:
+    value:
+      SIGMA: 2.0
+      STRENGTH: 0.03
+  VAL_HIGHLIGHT_BLOOM:
+    value:
+      SIGMA: 2.0
+      STRENGTH: 0.03

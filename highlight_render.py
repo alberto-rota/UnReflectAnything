@@ -12,7 +12,10 @@ import torch.nn.functional as F
 import torchvision.transforms as transforms
 
 # Note: transformers imports removed as they are not used
-from moge.model.v2 import MoGeModel
+from moge.model.v2 import MoGeModel as MoGeV2Model
+from moge.model.v3 import MoGeModel as MoGeV3Model
+from utilities.masking import inpaint_pixel_mask
+from utilities.specular_rendering import render_specular, compose_sensor
 
 
 # ---------------------------
@@ -66,7 +69,7 @@ def _resolve_num_lights(
     else:
         k_int = max(1, int(value) if value is not None else 1)
         k = torch.full((batch_size,), k_int, device=device, dtype=torch.long)
-    k_max = int(k.max().item())
+    k_max = hi if isinstance(value, (list, tuple)) and len(value) == 2 else k_int
     if k_max <= 1:
         return 1, torch.zeros((batch_size, 0), device=device)
     idx = torch.arange(1, k_max, device=device).view(1, -1)  # extra light indices
@@ -559,17 +562,44 @@ def time_module(module_name):
 class HighlightRender(nn.Module):
     def __init__(
         self,
-        geometry_model_name="Ruicheng/moge-2-vits-normal",  # Changed parameter name
+        geometry_model_name="Ruicheng/moge-3-vitl",
         height=852,
         width=1096,
         enable_timing=False,
         n_rel=1.5,
         F0=0.4,
+        geometry_resolution_level=4,
+        geometry_refine_steps=1,
+        geometry_use_fp16=True,
+        compile_specular=False,
+        load_geometry_model=True,
     ):
         super().__init__()
         # Load MoGe model for joint depth and normal estimation
-        self.geometry_model = MoGeModel.from_pretrained(geometry_model_name)
-        self.geometry_model.eval()  # Set to eval mode
+        model_class = (
+            MoGeV3Model if "moge-3" in str(geometry_model_name).lower() else MoGeV2Model
+        )
+        self.geometry_model = (
+            model_class.from_pretrained(geometry_model_name)
+            if load_geometry_model
+            else None
+        )
+        if self.geometry_model is not None:
+            self.geometry_model.eval()
+            self.geometry_model.requires_grad_(False)
+        self.geometry_is_v3 = model_class is MoGeV3Model
+        self.geometry_infer_kwargs = dict(
+            resolution_level=geometry_resolution_level, use_fp16=geometry_use_fp16
+        )
+        if self.geometry_is_v3:
+            self.geometry_infer_kwargs["refine_steps"] = geometry_refine_steps
+        if compile_specular:
+            self.specular_kernel = torch.compile(
+                render_specular, options={"triton.cudagraphs": False}, dynamic=False
+            )
+            self.sensor_kernel = torch.compile(
+                compose_sensor, options={"triton.cudagraphs": False}, dynamic=False
+            )
         self.height = height
         self.width = width
         self.resizer = transforms.Resize((height, width))
@@ -585,6 +615,12 @@ class HighlightRender(nn.Module):
     def enable_timing_mode(self, enabled=True):
         """Enable or disable timing mode."""
         self._timing_enabled = enabled
+
+    def train(self, mode=True):
+        super().train(mode)
+        if self.geometry_model is not None:
+            self.geometry_model.eval()
+        return self
 
     def reset_timing_stats(self):
         """Clear all timing statistics."""
@@ -655,7 +691,7 @@ class HighlightRender(nn.Module):
         )
         ones = torch.ones_like(xs, dtype=torch.float32)
         pix = torch.stack([xs.float(), ys.float(), ones], dim=0)  # [3,H,W]
-        return pix.unsqueeze(0).repeat(B, 1, 1, 1)  # [B,3,H,W]
+        return pix.unsqueeze(0).expand(B, -1, -1, -1)  # [B,3,H,W]
 
     def backproject_depth(self, depth, K):
         """
@@ -668,7 +704,9 @@ class HighlightRender(nn.Module):
         grid = self.make_pixel_grid(B, H, W, depth.device)  # [B,3,H,W]
         # Sanitize intrinsics and use pseudo-inverse for numerical stability
         K = torch.nan_to_num(K, nan=0.0, posinf=1e6, neginf=-1e6)
-        Kinv = torch.linalg.pinv(K)  # [B,3,3]
+        # inv_ex avoids the host synchronization of checked CUDA inversion.
+        Kinv, info = torch.linalg.inv_ex(K)
+        Kinv = torch.where((info == 0)[:, None, None], Kinv, 0)
         rays = (Kinv @ grid.flatten(2)).view(B, 3, H, W)  # [B,3,H,W]
         # Camera looks along +Z; 3D point = ray * depth
         P = rays * depth  # [B,3,H,W]
@@ -715,16 +753,25 @@ class HighlightRender(nn.Module):
             depth: [B,1,H,W] depth map
             normals: [B,3,H,W] surface normals
         """
+        if self.geometry_model is None:
+            raise RuntimeError(
+                "Pass geometry=(depth, normals, pixel_intrinsics) when load_geometry_model=False"
+            )
         with torch.no_grad():
-            mogeout = self.geometry_model.infer(image)  # image: [B,3,H,W]
+            mogeout = self.geometry_model.infer(image, **self.geometry_infer_kwargs)
 
         # Extract depth [B,H,W] and normals [B,H,W,3]
         depth = mogeout["depth"]  # [B,H,W]
         normals = mogeout["normal"]  # [B,H,W,3]
         intrinsics = mogeout["intrinsics"].clone()
-        intrinsics[:, 0, 2] = image.shape[3] / 2  # cx (width/2)
-        intrinsics[:, 1, 2] = image.shape[2] / 2  # cy (height/2)
-        intrinsics[:, :2, :2] = intrinsics[:, :2, :2] * 500
+        # MoGe returns normalized intrinsics, using pixel centers (x+.5)/W.
+        intrinsics[:, 0, :] *= self.width
+        intrinsics[:, 1, :] *= self.height
+        intrinsics[:, 0, 2] -= 0.5
+        intrinsics[:, 1, 2] -= 0.5
+        valid = mogeout.get("mask", torch.ones_like(depth, dtype=torch.bool))
+        depth = torch.where(valid & torch.isfinite(depth) & (depth > 0), depth, 0)
+        normals = torch.where(valid[..., None], normals, 0)
         # Sanitize potential NaN/Inf from the geometry model
         depth = torch.nan_to_num(depth, nan=0.0, posinf=1e6, neginf=-1e6)
         normals = torch.nan_to_num(normals, nan=0.0, posinf=0.0, neginf=0.0)
@@ -800,24 +847,20 @@ class HighlightRender(nn.Module):
 
         # Azimuth (left-right): uniform sampling in degrees, then convert to radians
         az_deg = (
-            torch.rand(batch_size, device=device) * (max_right - min_left)
-            + min_left
-            - 90
+            torch.rand(batch_size, device=device) * (max_right - min_left) + min_left
         )  # [B]
         az_rad = az_deg * (np.pi / 180.0)  # [B]
 
         # Elevation (above-below): uniform sampling in degrees, then convert to radians
         elev_deg = (
-            torch.rand(batch_size, device=device) * (max_below - min_above)
-            + min_above
-            - 90
+            torch.rand(batch_size, device=device) * (max_below - min_above) + min_above
         )  # [B]
         elev_rad = elev_deg * (np.pi / 180.0)  # [B]
 
         # Convert spherical to Cartesian coordinates
         # Camera coordinate system: Z forward, Y down, X right
         x = dist * torch.cos(elev_rad) * torch.sin(az_rad)  # [B] left-right
-        y = -dist * torch.sin(
+        y = dist * torch.sin(
             elev_rad
         )  # [B] above-below (negative for upward elevation)
         z = dist * torch.cos(elev_rad) * torch.cos(az_rad)  # [B] behind-front
@@ -1200,6 +1243,7 @@ class HighlightRender(nn.Module):
         return H, H_stokes, H_aop, H_dop, light_pos, pcloud, l, v
 
     # @time_module("forward_pass")
+    @torch.no_grad()
     def forward(
         self,
         rgb,
@@ -1247,6 +1291,13 @@ class HighlightRender(nn.Module):
         dataset_highlight_dilation=None,
         dataset_highlight_threshold=None,
         dataset_highlight_use_luminance=False,
+        rendering_model="blinn_phong",
+        geometry=None,
+        pbr_roughness=(0.12, 0.4),
+        pbr_f0=0.04,
+        pbr_light_radius=(0.02, 0.12),
+        pbr_material_variation=0.2,
+        pbr_shadow_steps=0,
     ):
         """
         Forward pass for polar highlight synthesis with geometric roughness.
@@ -1358,7 +1409,7 @@ class HighlightRender(nn.Module):
                 "pcloud": zeros_1hw(3),
                 "light_dir": zeros_1hw(3),
                 "view_dir": zeros_1hw(3),
-                "stokes_highlighted": zeros_1hw(3) if pol is not None else None,
+                "stokes_highlighted": pol if pol is not None else None,
                 "supervision_mask": torch.ones_like(zeros_1hw(1)),
                 "pixel_supervision_mask": torch.ones_like(zeros_1hw(1)),
                 "surface_roughness": surface_roughness,
@@ -1378,20 +1429,11 @@ class HighlightRender(nn.Module):
                     threshold=dataset_highlight_threshold,
                     use_luminance=dataset_highlight_use_luminance,
                 )
-                highlight_region = result["dataset_highlights_soft_mask"] > 0.01
-                if (
-                    dataset_highlight_dilation is not None
-                    and dataset_highlight_dilation > 0
-                ):
-                    highlight_region = (
-                        torch.nn.functional.max_pool2d(
-                            highlight_region.float(),
-                            kernel_size=dataset_highlight_dilation,
-                            stride=1,
-                            padding=dataset_highlight_dilation // 2,
-                        )
-                        > 0
-                    )
+                highlight_region = inpaint_pixel_mask(
+                    result["dataset_highlights_soft_mask"],
+                    0.0,
+                    dataset_highlight_dilation,
+                )
                 result["pixel_supervision_mask"] = (~highlight_region).int()
             if "dataset_highlights_soft_mask" not in result:
                 result["dataset_highlights_soft_mask"] = torch.zeros_like(
@@ -1399,9 +1441,44 @@ class HighlightRender(nn.Module):
                 )
             return result
 
-        depth, normals, moge_intrinsics = self.compute_geometry(
-            rgb
-        )  # [B,1,H,W], [B,3,H,W]
+        if rendering_model not in ("blinn_phong", "ggx"):
+            raise ValueError(f"Unknown rendering_model: {rendering_model}")
+        depth, normals, moge_intrinsics = (
+            self.compute_geometry(rgb) if geometry is None else geometry
+        )
+        if depth.shape != (B, 1, H, W) or normals.shape != rgb.shape:
+            raise ValueError(
+                "Geometry must match RGB: depth [B,1,H,W], normals [B,3,H,W]"
+            )
+        if rendering_model == "ggx":
+            result = self._forward_ggx(
+                rgb,
+                pol,
+                depth,
+                normals,
+                moge_intrinsics if isinstance(intrinsic, str) else intrinsic,
+                light_pos,
+                intensity,
+                num_lights,
+                light_sampling_ranges,
+                light_color_jitter,
+                pbr_roughness,
+                pbr_f0,
+                pbr_light_radius,
+                pbr_material_variation,
+                pbr_shadow_steps,
+                bloom_sigma,
+                bloom_strength,
+            )
+            return self._finish_highlight_result(
+                result,
+                rgb,
+                pol,
+                return_dataset_highlights,
+                dataset_highlight_threshold,
+                dataset_highlight_dilation,
+                dataset_highlight_use_luminance,
+            )
 
         # Apply geometric roughness to normals
         if n_blobs > 0:
@@ -1426,7 +1503,7 @@ class HighlightRender(nn.Module):
                 return_mask=False,
             )
 
-        if intrinsic == "compute":
+        if isinstance(intrinsic, str):
             intrinsic = moge_intrinsics.to(device)
         else:
             intrinsic = intrinsic.to(device)
@@ -1436,7 +1513,14 @@ class HighlightRender(nn.Module):
         pol_input = pol if pol is not None else torch.zeros_like(rgb)
 
         # Light position gets rescaled in relation to the average depth
-        light_pos_rescaled = light_pos * depth.mean()
+        if light_pos is None:
+            light_pos = self.sample_light_source(
+                batch_size=B,
+                device=device,
+                **(light_sampling_ranges or {"dist_to_camera": (0.3, 1.0)}),
+            )
+        scene_scale = depth.sum((-2, -1)) / (depth > 0).sum((-2, -1)).clamp_min(1)
+        light_pos_rescaled = light_pos * scene_scale
 
         # v2: additional point lights. Sampled here (same ranges as the primary
         # light unless `light_sampling_ranges` is given) and summed inside
@@ -1456,7 +1540,7 @@ class HighlightRender(nn.Module):
             for k in range(k_max - 1):
                 lp_k = (
                     self.sample_light_source(batch_size=B, device=device, **ranges)
-                    * depth.mean()
+                    * scene_scale
                 )
                 extra_lights.append((lp_k, extra_weights[:, k]))
         n_lights = 1 + extra_weights.sum(dim=1).long()  # [B]
@@ -1555,6 +1639,120 @@ class HighlightRender(nn.Module):
             "n_lights": n_lights,
         }
 
+        return self._finish_highlight_result(
+            result,
+            rgb,
+            pol,
+            return_dataset_highlights,
+            dataset_highlight_threshold,
+            dataset_highlight_dilation,
+            dataset_highlight_use_luminance,
+        )
+
+    def _forward_ggx(
+        self,
+        rgb,
+        pol,
+        depth,
+        normals,
+        intrinsic,
+        light_pos,
+        intensity,
+        num_lights,
+        ranges,
+        color_jitter,
+        roughness,
+        f0,
+        radius,
+        variation,
+        shadow_steps,
+        bloom_sigma,
+        bloom_strength,
+    ):
+        b = rgb.shape[0]
+        if not 0 <= f0 <= 1 or not 0 <= variation <= 1:
+            raise ValueError("PBR F0 and material variation must be in [0,1]")
+        if not 0 <= int(shadow_steps) <= 32:
+            raise ValueError("PBR shadow steps must be between 0 and 32")
+        k, weights = _resolve_num_lights(num_lights, b, rgb.device)
+        ranges = ranges or dict(
+            dist_to_camera=(0.3, 1.0),
+            left_right_angle=(-110, 110),
+            above_below_angle=(-90, 90),
+        )
+        lights = []
+        for i in range(k):
+            pos = (
+                light_pos
+                if i == 0 and light_pos is not None
+                else self.sample_light_source(batch_size=b, device=rgb.device, **ranges)
+            )
+            weight = torch.ones(b, device=rgb.device) if i == 0 else weights[:, i - 1]
+            color = sample_light_color(b, color_jitter, rgb.device)
+            lights.append((pos, weight, color))
+        # Float32 prevents GGX overflow for smooth surfaces under mixed precision.
+        with torch.autocast(device_type=rgb.device.type, enabled=False):
+            points = self.backproject_depth(
+                torch.nan_to_num(depth.float()), intrinsic.float()
+            )
+            kernel = getattr(self, "specular_kernel", render_specular)
+            radiance, stokes, light_dir, view = kernel(
+                points,
+                normals,
+                depth.float(),
+                intrinsic.float(),
+                lights,
+                roughness=roughness,
+                f0=f0,
+                light_radius=radius,
+                intensity=intensity,
+                material_variation=variation,
+                shadow_steps=int(shadow_steps),
+            )
+            if bloom_sigma > 0 and bloom_strength > 0:
+                # Lens scattering redistributes energy before sensor clipping.
+                strength = min(float(bloom_strength), 1.0)
+                radiance = (1 - strength) * radiance + strength * self.gaussian_blur(
+                    radiance, bloom_sigma
+                )
+                stokes = (1 - strength) * stokes + strength * self.gaussian_blur(
+                    stokes, bloom_sigma
+                )
+            sensor = getattr(self, "sensor_kernel", compose_sensor)
+            composed, highlight, dop, aop = sensor(rgb, radiance, stokes)
+        return dict(
+            highlight=highlight,
+            specular_radiance=radiance,
+            rgb_highlighted=composed.to(rgb.dtype),
+            stokes_highlight=stokes,
+            depth=depth,
+            normals=normals,
+            intrinsic=intrinsic,
+            H_dop=dop,
+            H_aop=aop,
+            light_pos=lights[0][0],
+            pcloud=points,
+            light_dir=light_dir,
+            view_dir=view,
+            surface_roughness=roughness,
+            intensity=intensity,
+            highlight_falloff=0.0,
+            highlight_density=0.0,
+            light_color=lights[0][2],
+            n_lights=1 + weights.sum(1).long(),
+            rendering_model="ggx",
+        )
+
+    def _finish_highlight_result(
+        self,
+        result,
+        rgb,
+        pol,
+        return_dataset_highlights,
+        dataset_highlight_threshold,
+        dataset_highlight_dilation,
+        dataset_highlight_use_luminance,
+    ):
         # Dataset Highlights are thresholded here
         if (
             return_dataset_highlights
@@ -1566,31 +1764,18 @@ class HighlightRender(nn.Module):
                 threshold=dataset_highlight_threshold,
                 use_luminance=dataset_highlight_use_luminance,
             )
-            # dataset_highlights_bool_mask = (dataset_highlights_soft_mask > 0).int()
             result["dataset_highlights_soft_mask"] = dataset_highlights_soft_mask
-            # Fix: Check soft mask > 0 (or a small epsilon) to respect the original threshold logic.
-            # The previous logic (soft > threshold) effectively applied the threshold twice.
-            highlight_region = dataset_highlights_soft_mask > 0.01
-
-            # 3. Dilate highlights (expand the forbidden area)
-            if (
-                dataset_highlight_dilation is not None
-                and dataset_highlight_dilation > 0
-            ):
-                highlight_region = (
-                    torch.nn.functional.max_pool2d(
-                        highlight_region.float(),
-                        kernel_size=dataset_highlight_dilation,
-                        stride=1,
-                        padding=dataset_highlight_dilation // 2,
-                    )
-                    > 0
-                )
+            # The brightness threshold was already applied by the soft-map
+            # function. Exclude every detected pixel, then dilate once.
+            highlight_region = inpaint_pixel_mask(
+                dataset_highlights_soft_mask, 0.0, dataset_highlight_dilation
+            )
 
             # 4. SUPERVISION mask = everywhere except highlights
             result["pixel_supervision_mask"] = (~highlight_region).int()
         # Only compute stokes_highlighted if pol was provided
         if pol is not None:
+            H_stokes = result["stokes_highlight"]
             S0_H, S1_H, S2_H = H_stokes[:, 0:1], H_stokes[:, 1:2], H_stokes[:, 2:3]
             stokes_updated = self.update_stokes_with_highlight(pol, S0_H, S1_H, S2_H)
             result["stokes_highlighted"] = stokes_updated

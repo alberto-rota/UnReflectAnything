@@ -20,6 +20,7 @@ _IDENTITY_KEY_MAP = {
     "POL_DIR_NAME": "pol_dir_name",
     "DIFFUSE_DIR_NAME": "diffuse_dir_name",
     "LOAD_HIGHLIGHT": "load_highlight",
+    "PAIRED_GT": "paired_gt",
 }
 _GENERIC = {
     "root_dir": "$DATASET_DIR/PLACEHOLDER/",
@@ -30,6 +31,7 @@ _GENERIC = {
     "pol_dir_name": "pol",
     "diffuse_dir_name": "diffuse",
     "load_highlight": False,
+    "paired_gt": False,
 }
 
 
@@ -102,7 +104,7 @@ DATASET_DEFAULTS: Dict[str, Dict[str, Any]] = {
         "RGB_DIR_NAME": "frames",
         "RGB_EXT": ".jpg",
     },
-    "SCANNET": {
+    "SCANNET": {  # <split>/rgb/*.jpg, written by scripts/export_scannet_rgb.py
         "ROOT_DIR": "$DATASET_DIR/SCANNET/",
         "RGB_DIR_NAME": "rgb",
         "RGB_EXT": ".jpg",
@@ -167,13 +169,17 @@ DATASET_DEFAULTS: Dict[str, Dict[str, Any]] = {
         "RGB_DIR_NAME": "color",
         "RGB_EXT": ".png",
     },
-    # Photorealistic synthetic indoor scenes: highlight-free renders make ideal
-    # clean backgrounds for the synthetic-specularity supervision. This is the
-    # layout written by scripts/expand_datasets.py: <split>/<scene>/rgb/*.png.
+    # Photorealistic synthetic indoor scenes with a real highlight-free pair.
+    # scripts/export_hypersim_pairs.py writes <split>/rgb/*.png (full render)
+    # and <split>/diffuse/*.png (reflectance * illumination, same tone map).
+    # PAIRED_GT: the engine supervises rgb -> diffuse directly instead of
+    # rendering synthetic highlights (see loss_utils.paired_specular_targets).
     "HYPERSIM": {
         "ROOT_DIR": "$DATASET_DIR/HYPERSIM/",
         "RGB_DIR_NAME": "rgb",
+        "DIFFUSE_DIR_NAME": "diffuse",
         "RGB_EXT": ".png",
+        "PAIRED_GT": True,
     },
     "KVASIRSEG": {
         "ROOT_DIR": "$DATASET_DIR/KVASIRSEG/",

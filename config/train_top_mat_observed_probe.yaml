@@ -1,0 +1,11 @@
+# Matched COCO comparison with synthetic-only residual MAT probe; only the
+# internal MAT visibility convention changes to TOP-style observed hole tokens.
+BASE_CONFIG: train_top_mat_synthetic_only_probe.yaml
+
+parameters:
+  NOTES:
+    value: "TOP-observed-hole MAT probe; separate edit and internal validity masks"
+  MODEL:
+    value:
+      TOKEN_INPAINTER:
+        TOKEN_INPAINTER_CLASS: TokenInpainter_MATObserved

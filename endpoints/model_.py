@@ -432,8 +432,8 @@ class UnReflectModel(_nn_module_base()):
     def forward(
         self,
         images: "Tensor",
-        threshold: float = 0.3,
-        dilation=40,
+        threshold: float = 0.2,
+        dilation: int = 3,
         inpaint_mask_override: Optional["Tensor"] = None,
         return_dict: bool = False,
         composite: bool = False,
@@ -449,13 +449,17 @@ class UnReflectModel(_nn_module_base()):
 
         Args:
             images: ``[B, 3, H, W]`` float tensor with values in ``[0, 1]``.
-            inpaint_mask_override: Optional ``[B, 1, H, W]`` binary mask to
-                force specific inpainting regions.
+            threshold: Highlight-head cutoff. Scores above this open a hole.
+                Default ``0.2``, the training recipe.
+            dilation: Predicted-mask dilation in pixels. Default ``3``.
+            inpaint_mask_override: Optional ``[B, 1, H, W]`` mask. A boolean
+                tensor is a teacher hole and is not dilated. A float tensor is
+                a soft highlight prediction.
             return_dict: If ``True`` return the full output dict; otherwise
                 return only the diffuse tensor.
-            composite: If ``True``, blend the predicted diffuse with the input
-                RGB at non-mask pixels using the model's predicted highlight
-                mask. Guarantees pixel-perfect identity outside the mask.
+            composite: Accepted for existing callers. The forward already
+                keeps source RGB outside the highlight hole, so feed-forward
+                mode does not blend a second time.
             mode: ``"feedforward"`` (default) runs the deterministic model.
                 ``"diffusion"`` uses its predicted mask with a lazy-loaded
                 pretrained latent-diffusion inpainter; it can hallucinate within
@@ -483,10 +487,12 @@ class UnReflectModel(_nn_module_base()):
             "inpaint_feed_raw_mask": self._inpaint_feed_raw_mask,
         }
         if inpaint_mask_override is not None:
-            batch["inpaint_mask_override"] = inpaint_mask_override.to(
-                device=self._device,
-                dtype=torch.float32,
-            )  # [B,1,H,W]
+            # Keep a boolean teacher hole boolean. Casting it to float makes
+            # the inner model dilate it and rewrite unsupervised tokens.
+            override = inpaint_mask_override.to(device=self._device)
+            if override.dtype != torch.bool:
+                override = override.float()
+            batch["inpaint_mask_override"] = override  # [B, 1, H, W]
 
         # Inference (always in eval / no-grad)
         self._model.eval()
@@ -500,20 +506,9 @@ class UnReflectModel(_nn_module_base()):
 
         normalized_mode = mode.lower().replace("-", "_")
         if normalized_mode in {"feedforward", "feed_forward"}:
-            if composite:
-                m = out.get("highlight_mask")  # [B,1,H,W] dilated pixel mask
-                if m is not None:
-                    m = F.avg_pool2d(m.float(), kernel_size=5, stride=1, padding=2)
-                    m = m.clamp(0.0, 1.0)
-                    if m.shape[-2:] != diffuse.shape[-2:]:
-                        m = F.interpolate(
-                            m,
-                            size=diffuse.shape[-2:],
-                            mode="bilinear",
-                            align_corners=False,
-                        )
-                    diffuse = diffuse * m + rgb_in * (1.0 - m)
-                    diffuse = diffuse.clamp(0.0, 1.0)
+            # composite is ignored. The inner forward already pastes source RGB
+            # outside the hole. Blending again pulls the repair back to the highlight.
+            _ = composite
         elif normalized_mode in {"diffusion", "latent_diffusion"}:
             m = out.get("highlight_mask")
             if m is None:

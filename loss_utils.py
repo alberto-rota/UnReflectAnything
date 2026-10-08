@@ -382,6 +382,137 @@ class HighlightRegressionLoss(nn.Module):
         return loss
 
 
+def specular_inpaint_targets(
+    clean_rgb: torch.Tensor,
+    highlighted_rgb: torch.Tensor,
+    dataset_highlight: torch.Tensor,
+    pixel_supervision_mask: torch.Tensor,
+    inpaint_threshold: float,
+    synthetic_highlight: torch.Tensor | None = None,
+    dilation: int = 1,
+    synthetic_score_mode: str = "renderer",
+    include_dataset_highlights: bool = True,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Return a soft detection target and the complete repair hole.
+
+    ``renderer`` preserves TOP's full synthetic lobe. ``rgb_change`` grades the
+    maximum per-channel change actually produced by compositing. Train the
+    detector on the same score that defines its inference repair mask. Existing
+    highlights remain holes but have no clean teacher; callers pool supervision
+    separately with ``patch_masks``.
+
+    All maps are [B, 1, H, W]. The RGB-change fallback is for callers without
+    a renderer map; engine training always supplies ``synthetic_highlight``.
+    """
+    from utilities.masking import inpaint_pixel_mask
+
+    corruption = (highlighted_rgb - clean_rgb).abs().amax(1, keepdim=True)
+    if synthetic_score_mode == "rgb_change":
+        synthetic_highlight = corruption
+    elif synthetic_score_mode == "renderer":
+        if synthetic_highlight is None:
+            synthetic_highlight = corruption
+    else:
+        raise ValueError(f"Unknown synthetic_score_mode: {synthetic_score_mode}")
+    if synthetic_highlight.shape != pixel_supervision_mask.shape:
+        raise ValueError("Synthetic highlight and supervision masks must be aligned")
+    highlight_target = synthetic_highlight.clamp(0, 1)
+    if include_dataset_highlights:
+        highlight_target = (highlight_target + dataset_highlight).clamp(0, 1)
+    return highlight_target, inpaint_pixel_mask(
+        highlight_target, inpaint_threshold, dilation
+    )
+
+
+def paired_specular_targets(
+    rgb: torch.Tensor,
+    diffuse: torch.Tensor,
+    inpaint_threshold: float,
+    dilation: int = 1,
+    min_diffuse_ratio: float = 0.35,
+    min_residual: float = 0.05,
+    non_diffuse_dilation: int = 5,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Targets for datasets that ship a rendered diffuse image (Hypersim).
+
+    Hypersim's diffuse is reflectance * illumination, so ``rgb - diffuse`` holds
+    every non-Lambertian term: specular, but also transmission (windows, glass,
+    curtains, blinds), metal, mirrors and emitters. A pixel whose diffuse
+    explains less than ``min_diffuse_ratio`` of the render is mostly one of
+    those. It is neither a hole nor supervised, and its clean value stays the
+    render so teacher tokens see the scene as it is. Elsewhere the per-channel
+    excess of the render over the diffuse is the highlight score, scaled like
+    ``synthetic_score_mode="rgb_change"``.
+
+    Args:
+        rgb: [B, 3, H, W] full render in [0, 1].
+        diffuse: [B, 3, H, W] diffuse render, tone-mapped with the same scale.
+        inpaint_threshold, dilation: Same hole contract as the synthetic path.
+        min_diffuse_ratio: Diffuse/render max-channel ratio below which a pixel
+            is treated as non-diffuse material.
+        min_residual: Residual needed before the ratio is tested. Dark shadows
+            have a tiny residual and stay valid.
+        non_diffuse_dilation: Odd kernel covering anti-aliased material borders.
+
+    Returns:
+        clean [B, 3, H, W], highlight score [B, 1, H, W], hole [B, 1, H, W] bool,
+        valid [B, 1, H, W] bool (True = supervised).
+    """
+    from utilities.masking import inpaint_pixel_mask
+
+    residual = (rgb - diffuse).clamp_min(0).amax(1, keepdim=True)  # [B, 1, H, W]
+    no_base = (residual > min_residual) & (
+        diffuse.amax(1, keepdim=True) < min_diffuse_ratio * rgb.amax(1, keepdim=True)
+    )
+    non_diffuse = inpaint_pixel_mask(no_base.float(), 0.5, non_diffuse_dilation)
+    clean = torch.where(non_diffuse, rgb, diffuse)
+    score = residual.masked_fill(non_diffuse, 0.0).clamp(0, 1)
+    hole = inpaint_pixel_mask(score, inpaint_threshold, dilation)
+    return clean, score, hole, ~non_diffuse
+
+
+def highlight_false_positive_hinge(
+    pred: torch.Tensor,
+    gt_hole: torch.Tensor,
+    threshold: float,
+    dilation: int,
+    eps: float = 1e-6,
+) -> torch.Tensor:
+    """Penalize highlight scores that would open an inpaint hole outside the GT hole.
+
+    The highlight regression loss focal-weights and class-balances residuals, so a
+    glow just above the inpaint threshold is almost free. That glow still replaces
+    DINO tokens, and the frozen decoder paints the replacement gray. This term is
+    the mean Charbonnier of the dilated score against 0, only on pixels the hard
+    mask would rewrite and the GT hole does not cover.
+
+    Args:
+        pred: [B, 1, H, W] soft highlight in [0, 1].
+        gt_hole: [B, 1, H, W] 1 = hole that has a clean teacher.
+        threshold: Same cutoff the forward uses to open a hole.
+        dilation: Same odd kernel the forward max-pools with before thresholding.
+        eps: Charbonnier epsilon.
+
+    Returns:
+        Scalar. Zero when no outside pixel would open a hole.
+    """
+    gt = gt_hole.float()
+    if gt.shape[-2:] != pred.shape[-2:]:
+        gt = F.interpolate(gt, size=pred.shape[-2:], mode="nearest")
+    k = int(dilation)
+    if k % 2 == 0:
+        k += 1
+    k = max(k, 1)
+    # [B, 1, H, W]. Match the forward: dilate, then compare to the threshold.
+    dilated_pred = F.max_pool2d(pred, kernel_size=k, stride=1, padding=k // 2)
+    protected = F.max_pool2d(gt, kernel_size=k, stride=1, padding=k // 2)
+    violating = (protected <= 0.5) & (dilated_pred > threshold)
+    if not bool(violating.any()):
+        return pred.new_zeros(())
+    values = dilated_pred[violating]  # [M]
+    return torch.sqrt(values * values + eps * eps).mean()
+
+
 class SeamLoss(nn.Module):
     """
     Seam loss for boundary consistency in inpainting.
@@ -578,17 +709,16 @@ class TokenInpaintLoss(nn.Module):
 
     Forward:
         tokens_completed: List[L] of (B, N, C) tensors - predicted tokens from inpainting model
-        tokens_teacher: List[L] of (B, N, C) tensors - target tokens from ground truth diffuse
-        patch_supervision_mask: (B, N) boolean mask - where to supervise
-                        (True = NOT supervised, False = supervised)
+        tokens_teacher: List[L] of (B, N, C) tensors - clean-diffuse teacher tokens
+        patch_supervision_mask: (B, N) boolean mask of the hole that has a clean
+                        teacher. True = supervise that token, False = leave it.
 
     Returns:
         Scalar loss value (averaged over layers)
 
     Notes:
-        - The mask is inverted internally: patch_supervision_mask=True means NOT supervised
-        - Features are normalized before computing distances for stable geometry
-        - Loss is averaged over all layers
+        - True entries are the supervised hole. The mask is not inverted.
+        - Loss is a weighted mean over DINO layers.
     """
 
     def __init__(self, token_feat_alpha: float = 0.5, layer_weights=None):
@@ -627,7 +757,9 @@ class TokenInpaintLoss(nn.Module):
         # No supervision, return zero loss
         do_we_even_supervise = patch_supervision_mask.any()
         if not do_we_even_supervise:
-            return torch.zeros((), device=tokens_teacher[0].device)
+            # Keep a zero-gradient path so token-only training can backward even
+            # when every hole overlaps an unknown dataset highlight.
+            return sum(t.sum() * 0.0 for t in tokens_completed)
 
         weights = self.layer_weights
         if weights is not None and len(weights) != len(tokens_completed):
@@ -1078,15 +1210,15 @@ def dark_region_consistency_loss(
     # Compute per-sample mean of the ring
     # mean_r: (B, C, 1, 1)
     mean_r = safe_mean(diffuse_rgb, ring_mask)
-    
+
     # Compute luminance of the ring mean (avg of channels)
     # lum_r: (B, 1, 1, 1)
     lum_r = mean_r.mean(dim=1, keepdim=True)
-    
+
     # Compute weight: 1.0 if lum_r == 0, 0.0 if lum_r >= threshold
     # weight: (B, 1, 1, 1)
     weight = (1.0 - (lum_r / dark_threshold)).clamp(min=0.0, max=1.0)
-    
+
     # If all weights are zero, return 0
     if weight.sum() == 0:
         return torch.tensor(0.0, device=diffuse_rgb.device, dtype=diffuse_rgb.dtype)
@@ -1094,14 +1226,14 @@ def dark_region_consistency_loss(
     # Compute mean of the hole
     # mean_h: (B, C, 1, 1)
     mean_h = safe_mean(diffuse_rgb, hole_mask)
-    
+
     # L1 difference between hole mean and ring mean
-    diff = (mean_h - mean_r).abs() # (B, C, 1, 1)
-    
+    diff = (mean_h - mean_r).abs()  # (B, C, 1, 1)
+
     # Weighted loss
     # Average over channels and batch
     loss = (diff * weight).mean()
-    
+
     return loss
 
 

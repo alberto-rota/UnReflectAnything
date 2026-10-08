@@ -15,8 +15,10 @@ def log_memory_usage(
     if memory_monitoring and torch.cuda.is_available():
         allocated = torch.cuda.memory_allocated() / 1024**3
         reserved = torch.cuda.memory_reserved() / 1024**3
+        peak = torch.cuda.max_memory_reserved() / 1024**3
         logger.info(
-            f"GPU Memory - {context}: Allocated: {allocated:.2f}GB, Reserved: {reserved:.2f}GB"
+            f"GPU Memory - {context}: Allocated: {allocated:.2f}GB, "
+            f"Reserved: {reserved:.2f}GB, Peak reserved: {peak:.2f}GB"
         )
 
 

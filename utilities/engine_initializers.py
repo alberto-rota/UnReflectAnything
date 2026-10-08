@@ -120,7 +120,7 @@ def dataloaders(dataset, config):
         training_ds, batch_size=batch_size, shuffle=shuffle
     )
     validation_dl = torch.utils.data.DataLoader(
-        validation_ds, batch_size=batch_size, shuffle=shuffle
+        validation_ds, batch_size=batch_size, shuffle=False
     )
     return {
         "dataset": {

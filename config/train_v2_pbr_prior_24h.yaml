@@ -1,0 +1,154 @@
+# 24-hour single-GPU (GB10) run toward the UnReflectAnything v2 weights.
+#
+# Recipe = v2 data pipeline / augmentation / EMA at 896px (train_v2.yaml)
+#        + TOP-style supervision contract: actual RGB-change holes, synthetic-only
+#          repair targets, logit-BCE detector, frozen highlight fusion with a
+#          low-rate RGB head, in-hole RGB loss through the frozen DPT (train_top_mat.yaml)
+#        + fresh MoGe3 / GGX physically based highlights before every forward pass
+#          (train_pbr.yaml)
+#        + the TOP-observed TokenInpainter_Prior. In the matched 448px COCO ablations
+#          it beat observed-hole MAT at equal budget under both MoGe2
+#          (radiant-field-1204 vs prime-planet-1205) and MoGe3 geometry
+#          (silvery-meadow-1208 vs confused-fire-1209), and kept improving with budget
+#          (deep-jazz-1206, 15 epochs).
+#
+# Launch (shared GB10: 40 GB GPU cap, 20 GB host RAM, watchdog at MemAvailable < 25 GB):
+#   setsid nohup scripts/launch_capped.sh tmp/v2_24h/train.log config/train_v2_pbr_prior_24h.yaml \
+#     > /dev/null 2>&1 < /dev/null &
+BASE_CONFIG: train_pbr.yaml
+REPLACE_PARAMETERS: [DATASETS, DATASET_SAMPLING]
+
+parameters:
+  NOTES:
+    value: "v2 24h: TOP-observed Prior 896px, MoGe3+GGX fresh highlights, in-the-wild corpus + paired Hypersim diffuse targets, strided val/test subsets"
+  SEED:
+    value: 2026
+
+  ### INPAINTER: TOP-observed Prior (see config/ablate_top_prior.yaml)
+  MODEL:
+    value:
+      TOKEN_INPAINTER:
+        TOKEN_INPAINTER_CLASS: TokenInpainter_Prior
+        DEPTH: 6
+        HEADS: 16
+        DROP: 0.0
+        USE_POSITIONAL_ENCODING: True
+        USE_FINAL_NORM: True
+        USE_LOCAL_PRIOR: True
+        LOCAL_PRIOR_WEIGHT: 0.5
+        LOCAL_PRIOR_KERNEL: 5
+        SEED_NOISE_STD: 0.001
+        USE_LAYER_EMBEDDING: False
+        PREDICT_PRIOR_RESIDUAL: False
+        TOKEN_INPAINTER_LR: 1.0e-4
+  INPAINT_FEED_RAW_MASK:
+    value: False  # TOP passed the inverted hole to Prior: the observed hole token stays visible internally.
+
+  ### DATA: everything currently on disk under DATA/datasets (no surgical sets present).
+  DATASETS:
+    value:
+      COCO:
+        TRAIN_SCENES: [train2017]
+        VAL_SCENES: [val2017]
+        TARGET_SIZE: [896, 896]
+        RESIZE_MODE: "resize+crop"
+        SAMPLE_EVERY_N: 1
+        LOAD_RGB_ONLY: True
+      ADE20K:
+        TRAIN_SCENES: [training]
+        VAL_SCENES: [validation]
+        TARGET_SIZE: [896, 896]
+        RESIZE_MODE: "resize+crop"
+        SAMPLE_EVERY_N: 1
+        LOAD_RGB_ONLY: True
+      PLACES365:
+        ROOT_DIR: "$DATASET_DIR/PLACES365_HR"
+        TRAIN_SCENES: [train]
+        VAL_SCENES: [val]
+        TARGET_SIZE: [896, 896]
+        RESIZE_MODE: "resize+crop"
+        SAMPLE_EVERY_N: 1
+        LOAD_RGB_ONLY: True
+      DIV2K:
+        TRAIN_SCENES: [DIV2K_train_HR]
+        VAL_SCENES: [DIV2K_valid_HR]
+        TARGET_SIZE: [896, 896]
+        RESIZE_MODE: "resize+crop"
+        SAMPLE_EVERY_N: 1
+        LOAD_RGB_ONLY: True
+      FLICKR2K:
+        ROOT_DIR: "$DATASET_DIR/FLICKR2K_EXPANDED"
+        TRAIN_SCENES: [train]
+        VAL_SCENES: [val]
+        TARGET_SIZE: [896, 896]
+        RESIZE_MODE: "resize+crop"
+        SAMPLE_EVERY_N: 1
+        LOAD_RGB_ONLY: True
+      IMAGEFOLDER:  # DTD textures
+        ROOT_DIR: "$DATASET_DIR/DTD"
+        TRAIN_SCENES: [train]
+        VAL_SCENES: [val]
+        TARGET_SIZE: [896, 896]
+        RESIZE_MODE: "resize+crop"
+        SAMPLE_EVERY_N: 4
+        LOAD_RGB_ONLY: True
+      HYPERSIM:
+        ROOT_DIR: "$DATASET_DIR/HYPERSIM"
+        RGB_DIR_NAME: "rgb"
+        TRAIN_SCENES: [train]
+        VAL_SCENES: [val]
+        TARGET_SIZE: [896, 896]
+        RESIZE_MODE: "resize+crop"
+        SAMPLE_EVERY_N: 1
+        LOAD_RGB_ONLY: True
+      SCANNET:
+        TRAIN_SCENES: [train]
+        VAL_SCENES: [val]
+        TARGET_SIZE: [896, 896]
+        RESIZE_MODE: "resize+crop"
+        SAMPLE_EVERY_N: 5  # already exported at stride 5; 130k/25k frames are highly redundant
+        LOAD_RGB_ONLY: True
+  DATASET_SAMPLING:
+    value:
+      MODE: balanced
+      SAMPLES_PER_EPOCH: 2000  # measured ~3.7 s/image at 896px batch 2 on the shared GB10 -> ~2.2h/epoch incl. val; 10 epochs ~ 24h
+      REPLACEMENT: True
+      WEIGHTS:  # mass per dataset, not per frame
+        COCO: 3.0
+        PLACES365: 2.0
+        ADE20K: 1.5
+        DIV2K: 1.0
+        FLICKR2K: 1.0
+        IMAGEFOLDER: 0.5
+        HYPERSIM: 1.5
+        SCANNET: 1.5
+
+  ### BUDGET / MONITORING
+  MAX_GPU_MEMORY_GB:
+    value: 40  # shared GB10: hard cap on this process's CUDA allocator (see scripts/launch_capped.sh)
+  BATCH_SIZE:
+    value: 2  # batch 4 peaked at ~37 GiB reserved (at the 40 GB cap); 2 leaves headroom
+  GRADIENT_ACCUMULATION_STEPS:
+    value: 2  # effective batch 4, as in the validated 448px Prior runs
+  NUM_WORKERS:
+    value: 6  # host RAM is shared; launch_capped.sh limits it to 20 GB
+  EPOCHS:
+    value: 10
+  SAVE_INTERVAL:
+    value: 1  # checkpoint after every epoch
+  EVAL_SUBSET_STRIDED:
+    value: True  # fixed, evenly strided subset across all val datasets (not first-N COCO batches)
+  MAX_VALIDATION_BATCHES:
+    value: 200  # 400 frozen, strided validation images per epoch (~15 min)
+  MAX_TEST_BATCHES:
+    value: 300  # 600 images in the final test pass
+  LOG_INTERVAL:
+    value: 20
+  WANDB_LOG_INTERVAL:
+    value: 10
+  IMAGE_LOG_INTERVAL:
+    value: 300
+  MODEL_WATCHER_FREQ_WANDB:
+    value: 500
+  MLCP_ENABLED:
+    value: True

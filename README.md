@@ -28,6 +28,39 @@ UnReflectAnything v2 keeps the v1 idea (synthetic specularities, supervision in 
 - **Model & training**: per-layer embedding in the shared token inpainter, bf16 mixed precision, EMA weights, and a hole-focused diffuse loss.
 - **Tooling**: `python preview_highlights.py --images <dir>` renders a v1-vs-v2 grid of the synthetic supervision before you spend GPU hours.
 
+For the MoGe3/GGX renderer with linear-light sensor composition, use
+`config/train_pbr.yaml`. See [highlight synthesis](docs/highlight_synthesis.md)
+for the geometry-only fast path, configuration, verification, and runtime tradeoffs.
+
+### MAT-style token inpainting experiment
+
+The W&B run tagged **TOP** (`crisp-bee-609`) used `TokenInpainter_Prior`,
+not MAT. Its observed highlighted tokens were available to the inpainter and
+its frozen decoder rendered the full image. That trained system cannot be
+recreated by changing only the inpainter class. The exact committed code is
+available separately at `tmp/top-commit` (Git revision `cd78b2d`); the run's
+original weights have not been identified locally.
+
+`config/train_top_mat.yaml` inherits the v2 recipe and selects `TokenInpainter_MATResidual`
+(`token_inpainters.py`). The five-stage 56→28→14→28→56 token pyramid uses
+shifted-window attention over visible keys and propagates validity as holes are
+filled. It returns DINOv3-shaped tokens to the existing pretrained DPT diffuse
+decoder. Since specular pixels are partly observed, residual MAT keeps their
+input tokens and learns a context-derived correction. The highlight head uses
+logit-space BCE to avoid vanishing gradients after sigmoid saturation.
+Run with `python train.py config/train_top_mat.yaml`. This recipe restores the
+`TOP` run's single white Blinn–Phong light and alpha-over compositing, with
+the broad lobe physically cropped before rendering (falloff 0.55) and
+separate repair and supervision masks. Bright regions already present in
+unpaired photographs have no clean removal target: they are excluded from
+teacher and detector losses, but are not fabricated as training repair holes.
+Mixed patches are excluded from the token loss. It retains
+v2's data and 896px resolution, with activation checkpointing. MAT weights
+from the original RGB-image generator are not compatible with this token model;
+the new inpainter trains from scratch. `config/train_v2.yaml` retains the broader
+v2 rendering distribution. See the [mask and supervision audit](MASK_AUDIT.md)
+for the historical bugs, exact mask conventions, diagnostic runs and remaining limitations.
+
 ## Installation
 ```bash
 pip install unreflectanything
@@ -93,7 +126,9 @@ Start the server in a separate terminal or configure it as an MCP server:
 mlcp serve
 ```
 
-The training process logs batch and epoch scalars on rank 0. An MCP client can
+The training process logs batch and epoch scalars on rank 0, and writes each
+comparison panel as a JPEG under `~/.mlcp/media/<run_id>/`. The run log records
+`image step=… key=… path=…` for that file. An MCP client can
 request a graceful stop with the `request_stop` tool, or adjust supported live
 controls such as `lr` and `lr/group_0`. To disable MLCP for a run, add
 `--MLCP_ENABLED=False` to the training command. The database location can be

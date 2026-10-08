@@ -99,15 +99,16 @@ class UsageMonitor:
     def compute_flops(
         self,
         rgb_batch: "Tensor",
-        inpaint_mask_override: "Tensor",
-        inpaint_mask_dilation: int = 11,
+        inpaint_mask_override: "Tensor" | None = None,
+        inpaint_mask_dilation: int = 3,
     ):
         """Compute FLOPS for a single forward pass.
 
         Args:
             rgb_batch: Input RGB batch tensor of shape [B,3,H,W].
-            inpaint_mask_override: Patch mask tensor of shape [B,1,H,W].
-            inpaint_mask_dilation: Dilation value for mask processing. Defaults to 11.
+            inpaint_mask_override: Optional hole mask [B,1,H,W]. Omit it so the
+                highlight head chooses the hole, which is the inference path.
+            inpaint_mask_dilation: Dilation of a predicted highlight mask.
         """
         try:
             from fvcore.nn import FlopCountAnalysis
@@ -123,9 +124,13 @@ class UsageMonitor:
                 # Ensure inputs are detached and don't require gradients
                 # fvcore may have issues with tensors that have gradients or are part of computation graph
                 rgb_detached = rgb_batch.detach().clone().requires_grad_(False)
-                mask_detached = (
-                    inpaint_mask_override.detach().clone().requires_grad_(False)
-                )
+                dummy_input = {
+                    "rgb": rgb_detached,
+                }
+                if inpaint_mask_override is not None:
+                    dummy_input["inpaint_mask_override"] = (
+                        inpaint_mask_override.detach().clone().requires_grad_(False)
+                    )
 
                 # Create a proper nn.Module wrapper for fvcore compatibility
                 class ModelWrapper(torch.nn.Module):
@@ -163,14 +168,6 @@ class UsageMonitor:
                 model_wrapper = ModelWrapper(self.model, dilation_value)
                 model_wrapper.eval()
 
-                # Create a dummy input dict matching the model's expected input
-                # Note: dilation_value is stored in the wrapper, not passed in dict
-                # to avoid fvcore tracing issues
-                dummy_input = {
-                    "rgb": rgb_detached,
-                    "inpaint_mask_override": mask_detached,
-                    # inpaint_mask_dilation will be set by the wrapper's forward method
-                }
                 # Suppress fvcore warnings about unsupported operators
                 # Temporarily patch round() to handle tensors for fvcore compatibility
                 import builtins

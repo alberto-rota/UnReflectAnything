@@ -1,7 +1,9 @@
-import torch
-import torch.nn as nn
-import torch.nn.functional as F
 import math
+
+import torch
+import torch.nn.functional as F
+from torch import nn
+from torch.utils.checkpoint import checkpoint
 
 ####
 ### NAIVE LINEAR TOKEN INPAINTER
@@ -629,3 +631,638 @@ class TokenInpainter_Blended(nn.Module):
         )
 
         return distance
+
+
+####
+### MAT TOKEN INPAINTER
+### Mask-aware transformer (Li et al., CVPR 2022) on a square DINO token grid.
+### Partial-conv stem, then five Swin stages [2, 3, 4, 3, 2] at H -> H/2 -> H/4 -> H/2 -> H.
+### Known tokens are copied back. There is no context prior.
+####
+
+
+def _stage_depths(depth: int) -> list[int]:
+    """Spread ``depth`` blocks over MAT's 5 stages. ``depth=14`` is ``[2, 3, 4, 3, 2]``."""
+    if depth < 5:
+        raise ValueError(f"TokenInpainter_MAT needs at least 5 blocks, got {depth}.")
+    if depth == 14:
+        return [2, 3, 4, 3, 2]
+    counts = [1, 1, 1, 1, 1]
+    order = (2, 1, 3, 0, 4)
+    for i in range(depth - 5):
+        counts[order[i % 5]] += 1
+    return counts
+
+
+class FullyConnectedLayer(nn.Module):
+    """MAT ``FullyConnectedLayer``: fan-in scaled weight, optional leaky ReLU."""
+
+    def __init__(self, in_features: int, out_features: int, activation: str = "linear"):
+        super().__init__()
+        self.weight = nn.Parameter(torch.randn(out_features, in_features))  # [out, in]
+        self.bias = nn.Parameter(torch.zeros(out_features))  # [out]
+        self.activation = activation
+        self.weight_gain = 1.0 / math.sqrt(in_features)
+        self.act_gain = math.sqrt(2.0) if activation == "lrelu" else 1.0
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        # x: [..., in_features] -> [..., out_features]
+        out = x.matmul(self.weight.t() * self.weight_gain) + self.bias
+        if self.activation == "lrelu":
+            out = F.leaky_relu(out, 0.2) * self.act_gain
+        return out
+
+
+class Conv2dLayer(nn.Module):
+    """MAT ``Conv2dLayer`` without the StyleGAN resample kernels.
+
+    ``up`` nearest-upsamples before a same-size conv. ``down`` is a strided conv.
+    """
+
+    def __init__(
+        self,
+        in_channels: int,
+        out_channels: int,
+        kernel_size: int,
+        activation: str = "linear",
+        up: int = 1,
+        down: int = 1,
+    ):
+        super().__init__()
+        self.up = int(up)
+        self.down = int(down)
+        self.activation = activation
+        self.padding = kernel_size // 2
+        self.weight_gain = 1.0 / math.sqrt(in_channels * kernel_size * kernel_size)
+        self.act_gain = math.sqrt(2.0) if activation == "lrelu" else 1.0
+        self.weight = nn.Parameter(
+            torch.randn(out_channels, in_channels, kernel_size, kernel_size)
+        )  # [O, I, K, K]
+        self.bias = nn.Parameter(torch.zeros(out_channels))  # [O]
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        # x: [B, I, H, W]
+        weight = self.weight * self.weight_gain
+        if self.up > 1:
+            x = F.interpolate(x, scale_factor=self.up, mode="nearest")
+        stride = self.down if self.down > 1 else 1
+        x = F.conv2d(x, weight, None, stride=stride, padding=self.padding)
+        x = x + self.bias.view(1, -1, 1, 1)
+        if self.activation == "lrelu":
+            x = F.leaky_relu(x, 0.2) * self.act_gain
+        return x
+
+
+class Conv2dLayerPartial(nn.Module):
+    """Convolution renormalized by the count of valid inputs in the window.
+
+    ``mask`` is 1 on valid positions. The returned mask is 1 wherever the window
+    saw a valid input, which is how MAT grows the known region.
+    """
+
+    def __init__(
+        self,
+        in_channels: int,
+        out_channels: int,
+        kernel_size: int,
+        activation: str = "lrelu",
+        up: int = 1,
+        down: int = 1,
+    ):
+        super().__init__()
+        self.conv = Conv2dLayer(
+            in_channels,
+            out_channels,
+            kernel_size,
+            activation=activation,
+            up=up,
+            down=down,
+        )
+        self.register_buffer(
+            "weight_maskUpdater",
+            torch.ones(1, 1, kernel_size, kernel_size),
+            persistent=False,
+        )
+        self.slide_winsize = float(kernel_size * kernel_size)
+        self.stride = int(down)
+        self.padding = kernel_size // 2
+
+    def forward(
+        self, x: torch.Tensor, mask: torch.Tensor | None = None
+    ) -> tuple[torch.Tensor, torch.Tensor | None]:
+        # x: [B, C, H, W]. mask: [B, 1, H, W] or None.
+        if mask is None:
+            return self.conv(x), None
+        with torch.no_grad():
+            updater = self.weight_maskUpdater.to(dtype=x.dtype, device=x.device)
+            if self.conv.up > 1:
+                mask_for_count = F.interpolate(
+                    mask, scale_factor=self.conv.up, mode="nearest"
+                )
+                stride = 1
+            else:
+                mask_for_count = mask
+                stride = self.stride
+            update_mask = F.conv2d(
+                mask_for_count, updater, stride=stride, padding=self.padding
+            )  # [B, 1, H', W']
+            mask_ratio = self.slide_winsize / (update_mask + 1e-8)
+            update_mask = update_mask.clamp(0, 1)
+            mask_ratio = mask_ratio * update_mask
+        return self.conv(x) * mask_ratio, update_mask
+
+
+def token2feature(x: torch.Tensor, x_size: tuple[int, int]) -> torch.Tensor:
+    """[B, N, C] -> [B, C, H, W]."""
+    batch, _, channels = x.shape
+    height, width = x_size
+    return x.transpose(1, 2).reshape(batch, channels, height, width)
+
+
+def feature2token(x: torch.Tensor) -> torch.Tensor:
+    """[B, C, H, W] -> [B, H*W, C]."""
+    batch, channels, height, width = x.shape
+    return x.reshape(batch, channels, height * width).transpose(1, 2)
+
+
+def window_partition(x: torch.Tensor, window_size: int) -> torch.Tensor:
+    """[B, H, W, C] -> [B * nH * nW, window, window, C]."""
+    batch, height, width, channels = x.shape
+    x = x.view(
+        batch,
+        height // window_size,
+        window_size,
+        width // window_size,
+        window_size,
+        channels,
+    )
+    return (
+        x.permute(0, 1, 3, 2, 4, 5)
+        .contiguous()
+        .view(-1, window_size, window_size, channels)
+    )
+
+
+def window_reverse(
+    windows: torch.Tensor, window_size: int, height: int, width: int
+) -> torch.Tensor:
+    """[B * nH * nW, window, window, C] -> [B, H, W, C]."""
+    channels = windows.shape[-1]
+    n_h, n_w = height // window_size, width // window_size
+    batch = windows.shape[0] // (n_h * n_w)
+    x = windows.view(batch, n_h, n_w, window_size, window_size, channels)
+    return x.permute(0, 1, 3, 2, 4, 5).contiguous().view(batch, height, width, channels)
+
+
+def _swin_attn_mask(
+    height: int, width: int, window: int, shift: int, device: torch.device
+) -> torch.Tensor | None:
+    """-100 between tokens that share a rolled window but not a real window. [nW, N, N]."""
+    if shift <= 0:
+        return None
+    img_mask = torch.zeros((1, height, width, 1), device=device)  # [1, H, W, 1]
+    h_slices = (slice(0, -window), slice(-window, -shift), slice(-shift, None))
+    w_slices = (slice(0, -window), slice(-window, -shift), slice(-shift, None))
+    region = 0
+    for h_slice in h_slices:
+        for w_slice in w_slices:
+            img_mask[:, h_slice, w_slice, :] = region
+            region += 1
+    regions = window_partition(img_mask, window).reshape(-1, window * window)  # [nW, N]
+    attn_mask = regions.unsqueeze(1) - regions.unsqueeze(2)  # [nW, N, N]
+    return attn_mask.masked_fill(attn_mask != 0, -100.0).masked_fill(
+        attn_mask == 0, 0.0
+    )
+
+
+class Mlp(nn.Module):
+    def __init__(self, in_features: int, hidden_features: int, drop: float = 0.0):
+        super().__init__()
+        self.fc1 = FullyConnectedLayer(in_features, hidden_features, activation="lrelu")
+        self.fc2 = FullyConnectedLayer(hidden_features, in_features)
+        self.drop = nn.Dropout(drop)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        # x: [B, N, C]
+        return self.drop(self.fc2(self.drop(self.fc1(x))))
+
+
+class WindowAttention(nn.Module):
+    """MAT window attention. Invalid keys (mask 0) receive a -100 logit bias."""
+
+    def __init__(
+        self, dim: int, num_heads: int, attn_drop: float = 0.0, proj_drop: float = 0.0
+    ):
+        super().__init__()
+        if dim % num_heads != 0:
+            raise ValueError(f"dim {dim} must divide heads {num_heads}.")
+        self.num_heads = num_heads
+        self.head_dim = dim // num_heads
+        self.scale = self.head_dim**-0.5
+        self.q = FullyConnectedLayer(dim, dim)
+        self.k = FullyConnectedLayer(dim, dim)
+        self.v = FullyConnectedLayer(dim, dim)
+        self.proj = FullyConnectedLayer(dim, dim)
+        self.attn_drop = nn.Dropout(attn_drop)
+        self.proj_drop = nn.Dropout(proj_drop)
+
+    def forward(
+        self,
+        x: torch.Tensor,
+        mask_windows: torch.Tensor | None = None,
+        attn_mask: torch.Tensor | None = None,
+    ) -> tuple[torch.Tensor, torch.Tensor | None]:
+        """
+        x: [B*nW, N, C]. mask_windows: [B*nW, N, 1], 1 = valid key.
+        attn_mask: [nW, N, N] shifted-window mask, or None.
+        """
+        batch_windows, length, channels = x.shape
+        heads, head_dim = self.num_heads, self.head_dim
+        norm_x = F.normalize(x, p=2.0, dim=-1)
+        q = (
+            self.q(norm_x)
+            .reshape(batch_windows, length, heads, head_dim)
+            .permute(0, 2, 1, 3)
+        )
+        k = (
+            self.k(norm_x)
+            .reshape(batch_windows, length, heads, head_dim)
+            .permute(0, 2, 3, 1)
+        )
+        v = (
+            self.v(x)
+            .reshape(batch_windows, length, heads, head_dim)
+            .permute(0, 2, 1, 3)
+        )
+        attn = (q @ k) * self.scale  # [B*nW, heads, N, N]
+
+        if attn_mask is not None:
+            n_windows = attn_mask.shape[0]
+            attn = attn.view(
+                -1, n_windows, heads, length, length
+            ) + attn_mask.unsqueeze(1).unsqueeze(0)
+            attn = attn.view(-1, heads, length, length)
+
+        if mask_windows is not None:
+            key_bias = (
+                mask_windows.squeeze(-1).unsqueeze(1).unsqueeze(1)
+            )  # [B*nW, 1, 1, N]
+            attn = attn + key_bias.masked_fill(key_bias == 0, -100.0).masked_fill(
+                key_bias == 1, 0.0
+            )
+            with torch.no_grad():
+                # A window with any valid token becomes valid everywhere. [B*nW, N, 1]
+                mask_windows = (
+                    mask_windows.sum(dim=1, keepdim=True)
+                    .clamp(0, 1)
+                    .repeat(1, length, 1)
+                )
+
+        attn = self.attn_drop(torch.softmax(attn, dim=-1))
+        out = (attn @ v).transpose(1, 2).reshape(batch_windows, length, channels)
+        return self.proj_drop(self.proj(out)), mask_windows
+
+
+class SwinTransformerBlock(nn.Module):
+    """One MAT Swin block: shifted-window attention, channel fuse, then the MLP.
+
+    ``shift_size > 0`` rolls the grid. The attention mask stops a rolled window
+    from mixing tokens that were not neighbors. ``mask`` is 1 on valid tokens.
+    """
+
+    def __init__(
+        self,
+        dim: int,
+        num_heads: int,
+        window_size: int = 7,
+        shift_size: int = 0,
+        mlp_ratio: float = 2.0,
+        drop: float = 0.0,
+    ):
+        super().__init__()
+        self.window_size = int(window_size)
+        self.shift_size = int(shift_size)
+        self.attn = WindowAttention(dim, num_heads, attn_drop=drop, proj_drop=drop)
+        self.fuse = FullyConnectedLayer(dim * 2, dim, activation="lrelu")
+        self.mlp = Mlp(dim, int(dim * mlp_ratio), drop=drop)
+
+    def _window_and_shift(self, height: int, width: int) -> tuple[int, int]:
+        if min(height, width) <= self.window_size:
+            return min(height, width), 0
+        if height % self.window_size or width % self.window_size:
+            raise ValueError(
+                f"Token grid {(height, width)} is not divisible by window {self.window_size}."
+            )
+        return self.window_size, min(self.shift_size, self.window_size // 2)
+
+    def forward(
+        self,
+        x: torch.Tensor,
+        x_size: tuple[int, int],
+        mask: torch.Tensor | None = None,
+    ) -> tuple[torch.Tensor, torch.Tensor | None]:
+        # x: [B, H*W, C]. mask: [B, H*W, 1] or None.
+        height, width = x_size
+        batch, length, channels = x.shape
+        if length != height * width:
+            raise ValueError(f"Token length {length} != {height} * {width}.")
+        window, shift = self._window_and_shift(height, width)
+        shortcut = x
+        x = x.view(batch, height, width, channels)
+        if mask is not None:
+            mask = mask.view(batch, height, width, 1)
+
+        if shift > 0:
+            x = torch.roll(x, shifts=(-shift, -shift), dims=(1, 2))
+            if mask is not None:
+                mask = torch.roll(mask, shifts=(-shift, -shift), dims=(1, 2))
+
+        windows = window_partition(x, window).reshape(-1, window * window, channels)
+        if mask is not None:
+            mask_windows = window_partition(mask, window).reshape(
+                -1, window * window, 1
+            )
+        else:
+            mask_windows = None
+        attn_mask = _swin_attn_mask(height, width, window, shift, x.device)
+        windows, mask_windows = self.attn(windows, mask_windows, attn_mask)
+
+        windows = windows.view(-1, window, window, channels)
+        x = window_reverse(windows, window, height, width)
+        if mask is not None:
+            mask = window_reverse(
+                mask_windows.view(-1, window, window, 1), window, height, width
+            )
+
+        if shift > 0:
+            x = torch.roll(x, shifts=(shift, shift), dims=(1, 2))
+            if mask is not None:
+                mask = torch.roll(mask, shifts=(shift, shift), dims=(1, 2))
+
+        x = x.reshape(batch, height * width, channels)
+        x = self.mlp(self.fuse(torch.cat([shortcut, x], dim=-1)))
+        if mask is not None:
+            mask = mask.reshape(batch, height * width, 1)
+        return x, mask
+
+
+class PatchMerging(nn.Module):
+    def __init__(self, dim: int, down: int = 2):
+        super().__init__()
+        self.conv = Conv2dLayerPartial(
+            dim, dim, kernel_size=3, activation="lrelu", down=down
+        )
+
+    def forward(self, x, x_size, mask=None):
+        # x: [B, H*W, C] -> [B, H'*W', C]
+        x = token2feature(x, x_size)
+        if mask is not None:
+            mask = token2feature(mask, x_size)
+        x, mask = self.conv(x, mask)
+        x_size = (x.shape[-2], x.shape[-1])
+        x = feature2token(x)
+        if mask is not None:
+            mask = feature2token(mask)
+        return x, x_size, mask
+
+
+class PatchUpsampling(nn.Module):
+    def __init__(self, dim: int, up: int = 2):
+        super().__init__()
+        self.conv = Conv2dLayerPartial(
+            dim, dim, kernel_size=3, activation="lrelu", up=up
+        )
+
+    def forward(self, x, x_size, mask=None):
+        # x: [B, H*W, C] -> [B, H'*W', C]
+        x = token2feature(x, x_size)
+        if mask is not None:
+            mask = token2feature(mask, x_size)
+        x, mask = self.conv(x, mask)
+        x_size = (x.shape[-2], x.shape[-1])
+        x = feature2token(x)
+        if mask is not None:
+            mask = feature2token(mask)
+        return x, x_size, mask
+
+
+class BasicLayer(nn.Module):
+    """One MAT stage: optional merge, Swin blocks, then a partial-conv residual."""
+
+    def __init__(
+        self,
+        dim: int,
+        depth: int,
+        num_heads: int,
+        window_size: int,
+        downsample: nn.Module | None = None,
+        mlp_ratio: float = 2.0,
+        drop: float = 0.0,
+        use_checkpoint: bool = False,
+    ):
+        super().__init__()
+        self.use_checkpoint = bool(use_checkpoint)
+        self.downsample = downsample
+        self.blocks = nn.ModuleList(
+            [
+                SwinTransformerBlock(
+                    dim=dim,
+                    num_heads=num_heads,
+                    window_size=window_size,
+                    shift_size=0 if (block_idx % 2 == 0) else window_size // 2,
+                    mlp_ratio=mlp_ratio,
+                    drop=drop,
+                )
+                for block_idx in range(depth)
+            ]
+        )
+        self.conv = Conv2dLayerPartial(dim, dim, kernel_size=3, activation="lrelu")
+
+    def forward(self, x, x_size, mask=None):
+        # x: [B, H*W, C]. mask: [B, H*W, 1] or None.
+        if self.downsample is not None:
+            x, x_size, mask = self.downsample(x, x_size, mask)
+        identity = x
+        for block in self.blocks:
+            if self.use_checkpoint and self.training:
+                x, mask = checkpoint(block, x, x_size, mask, use_reentrant=False)
+            else:
+                x, mask = block(x, x_size, mask)
+        feat = token2feature(x, x_size)  # [B, C, H, W]
+        if mask is not None:
+            mask = token2feature(mask, x_size)
+        feat, mask = self.conv(feat, mask)
+        x = feature2token(feat) + identity  # [B, H*W, C]
+        if mask is not None:
+            mask = feature2token(mask)
+        return x, x_size, mask
+
+
+class TokenInpainter_MAT(nn.Module):
+    """Complete a masked DINO token grid with MAT's first-stage transformer.
+
+    Args:
+        tokens: [B, N, C], N = H * H, H divisible by 4.
+        hole: [B, N] bool, True = missing. MAT's mask is the complement
+            (1 = valid). Hole tokens are zeroed before the stem.
+    """
+
+    def __init__(
+        self,
+        dim: int = 1024,
+        depth: int = 14,
+        heads: int = 16,
+        drop: float = 0.0,
+        hidden_dim: int = 256,
+        window_sizes: list[int] | None = None,
+        gradient_checkpointing: bool = False,
+    ):
+        super().__init__()
+        self.depths = _stage_depths(depth)
+        self.hidden_dim = int(hidden_dim)
+        windows = list(window_sizes or [7, 14, 14, 14, 7])
+        if len(windows) != 5:
+            raise ValueError(f"window_sizes must have 5 entries, got {len(windows)}.")
+        if self.hidden_dim % int(heads) != 0:
+            raise ValueError(f"hidden_dim {self.hidden_dim} must divide heads {heads}.")
+        # MAT concatenates the known-region mask as an extra channel.
+        self.conv_first = Conv2dLayerPartial(
+            in_channels=dim + 1,
+            out_channels=self.hidden_dim,
+            kernel_size=3,
+            activation="lrelu",
+        )
+        # ratios [1, 1/2, 1/2, 2, 2]: full grid, down, down, up, up.
+        ratios = (1.0, 0.5, 0.5, 2.0, 2.0)
+        stages = []
+        for index, n_blocks in enumerate(self.depths):
+            ratio = ratios[index]
+            if ratio < 1:
+                merge = PatchMerging(self.hidden_dim, down=int(1 / ratio))
+            elif ratio > 1:
+                merge = PatchUpsampling(self.hidden_dim, up=int(ratio))
+            else:
+                merge = None
+            stages.append(
+                BasicLayer(
+                    dim=self.hidden_dim,
+                    depth=n_blocks,
+                    num_heads=int(heads),
+                    window_size=int(windows[index]),
+                    downsample=merge,
+                    drop=float(drop),
+                    use_checkpoint=bool(gradient_checkpointing),
+                )
+            )
+        self.tran = nn.ModuleList(stages)
+        self.output_proj = FullyConnectedLayer(self.hidden_dim, dim)
+
+    def _mat_valid_mask(self, hole: torch.Tensor) -> torch.Tensor:
+        """Tokens treated as known by MAT's partial conv and attention.
+
+        This mask controls the information the transformer can read, *not*
+        which tokens the caller replaces. The default is standard MAT.
+        """
+        return ~hole.bool()
+
+    def forward(
+        self, tokens: torch.Tensor, hole: torch.Tensor, layer_idx: int | None = None
+    ) -> torch.Tensor:
+        """
+        tokens: [B, N, C]. hole: [B, N] True = missing.
+        Returns [B, N, C]. ``layer_idx`` is accepted so the shared caller can pass the DINO layer.
+        """
+        del layer_idx
+        batch, count, channels = tokens.shape
+        side = int(round(count**0.5))
+        if side * side != count or side % 4 != 0:
+            raise ValueError(f"Token count {count} must be a square divisible by 4.")
+        grid = tokens.transpose(1, 2).reshape(
+            batch, channels, side, side
+        )  # [B, C, H, H]
+        valid = (
+            self._mat_valid_mask(hole)
+            .reshape(batch, 1, side, side)
+            .to(dtype=grid.dtype)
+        )  # [B, 1, H, H]
+        # MAT stem input: [mask - 0.5, features * mask].
+        stem = torch.cat([valid - 0.5, grid * valid], dim=1)  # [B, C+1, H, H]
+        feat, valid = self.conv_first(stem, valid)  # [B, hidden, H, H], [B, 1, H, H]
+        x = feature2token(feat)  # [B, N, hidden]
+        mask = feature2token(valid)  # [B, N, 1]
+        x_size = (side, side)
+        skips = []
+        mid = len(self.tran) // 2
+        for index, block in enumerate(self.tran):
+            if index < mid:
+                x, x_size, mask = block(x, x_size, mask)
+                skips.append(x)
+            elif index > mid:
+                x, x_size, _ = block(x, x_size, None)
+                x = x + skips[mid - index]  # [B, N, hidden]
+            else:
+                x, x_size, _ = block(x, x_size, None)
+        pred = self.output_proj(x)  # [B, N, C]
+        known = (~hole.bool()).unsqueeze(-1)  # [B, N, 1]
+        return torch.where(known, tokens, pred)
+
+
+class TokenInpainter_MATResidual(TokenInpainter_MAT):
+    """MAT context network that learns a correction to a partially observed token.
+
+    Highlights do not remove the entire pixel as conventional inpainting does:
+    the corrupted DINO feature still carries colour and structure. MAT's
+    mask-aware transformer sees only valid context and predicts the correction,
+    while a direct skip retains useful information in the original hole token.
+    A zero-initialized correction starts at identity rather than overwriting
+    partially observed regions with untrained/orthogonal features.
+
+    This intentionally has different checkpoint semantics from TokenInpainter_MAT;
+    start a new run when switching classes.
+    """
+
+    def __init__(
+        self,
+        dim: int = 1024,
+        depth: int = 14,
+        heads: int = 16,
+        drop: float = 0.0,
+        hidden_dim: int = 256,
+        window_sizes: list[int] | None = None,
+        gradient_checkpointing: bool = False,
+    ):
+        super().__init__(
+            dim=dim,
+            depth=depth,
+            heads=heads,
+            drop=drop,
+            hidden_dim=hidden_dim,
+            window_sizes=window_sizes,
+            gradient_checkpointing=gradient_checkpointing,
+        )
+        nn.init.zeros_(self.output_proj.weight)
+        nn.init.zeros_(self.output_proj.bias)
+
+    def forward(
+        self, tokens: torch.Tensor, hole: torch.Tensor, layer_idx: int | None = None
+    ) -> torch.Tensor:
+        correction = super().forward(tokens, hole, layer_idx=layer_idx)
+        return torch.where(hole.bool().unsqueeze(-1), tokens + correction, tokens)
+
+
+class TokenInpainter_MATObserved(TokenInpainter_MATResidual):
+    """TOP-like observed-hole denoising with MAT's five-stage transformer.
+
+    There are two distinct masks: ``hole`` is the *edit* mask (True = replace),
+    while MAT's internal valid mask is True on the *observed, highlighted hole*
+    tokens. Context tokens are masked in the MAT stem. This matches the unusual
+    information flow of TOP's Prior without inverting MAT's final copy-known
+    rule: the latter must still copy tokens OUTSIDE the edit hole. A residual
+    output makes the correction start at zero rather than repainting gray.
+
+    This is an explicit experimental variant; it is not the conventional MAT
+    missing-pixel setting and needs its own training/validation checkpoint.
+    """
+
+    def _mat_valid_mask(self, hole: torch.Tensor) -> torch.Tensor:
+        return hole.bool()
