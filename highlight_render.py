@@ -16,6 +16,14 @@ from moge.model.v2 import MoGeModel as MoGeV2Model
 from moge.model.v3 import MoGeModel as MoGeV3Model
 from utilities.masking import inpaint_pixel_mask
 from utilities.specular_rendering import render_specular, compose_sensor
+from utilities import material_highlights as mh
+from utilities import surgical_highlights as sh
+from utilities.material_prior import (
+    MaterialPrior,
+    fill_transparent,
+    sample_material_maps,
+    upsample_maps,
+)
 
 
 # ---------------------------
@@ -558,6 +566,26 @@ def time_module(module_name):
 
     return decorator
 
+
+
+def _merge_rows(parts, batch):
+    """Scatter per-group renderer outputs ([(row_index, result), ...]) back into batch order."""
+    out = {}
+    first = parts[0][1]
+    for key, value in first.items():
+        if torch.is_tensor(value) and value.ndim > 0 and value.shape[0] == len(parts[0][0]):
+            values = [p[1][key] for p in parts]
+            shape = (batch,) + tuple(values[0].shape[1:])
+            if any(tuple(v.shape[1:]) != shape[1:] for v in values):
+                out[key] = value
+                continue
+            merged = values[0].new_zeros(shape)
+            for (idx, _), v in zip(parts, values):
+                merged[idx] = v.to(merged.dtype)
+            out[key] = merged
+        else:
+            out[key] = value
+    return out
 
 class HighlightRender(nn.Module):
     def __init__(
@@ -1298,6 +1326,9 @@ class HighlightRender(nn.Module):
         pbr_light_radius=(0.02, 0.12),
         pbr_material_variation=0.2,
         pbr_shadow_steps=0,
+        material_options=None,
+        surgical=None,
+        surgical_options=None,
     ):
         """
         Forward pass for polar highlight synthesis with geometric roughness.
@@ -1342,6 +1373,11 @@ class HighlightRender(nn.Module):
             dataset_highlight_threshold: Brightness/luminance threshold for dataset highlights (optional)
             dataset_highlight_use_luminance: If True, use perceptually-weighted luminance for dataset highlights;
                                             if False, use simple mean brightness (default: False)
+            material_options: PBR_MATERIALS overrides (ggx_material only).
+            surgical: Optional [B] bool, rows from endoscopic datasets (ggx_material only):
+                one headlight at the scope tip, wet-tissue materials
+                (utilities/surgical_highlights.py).
+            surgical_options: PBR_SURGICAL overrides for those rows.
 
         Returns:
             dict with keys:
@@ -1441,7 +1477,7 @@ class HighlightRender(nn.Module):
                 )
             return result
 
-        if rendering_model not in ("blinn_phong", "ggx"):
+        if rendering_model not in ("blinn_phong", "ggx", "ggx_material"):
             raise ValueError(f"Unknown rendering_model: {rendering_model}")
         depth, normals, moge_intrinsics = (
             self.compute_geometry(rgb) if geometry is None else geometry
@@ -1449,6 +1485,44 @@ class HighlightRender(nn.Module):
         if depth.shape != (B, 1, H, W) or normals.shape != rgb.shape:
             raise ValueError(
                 "Geometry must match RGB: depth [B,1,H,W], normals [B,3,H,W]"
+            )
+        if rendering_model == "ggx_material":
+            kw = dict(
+                num_lights=num_lights,
+                color_jitter=light_color_jitter,
+                light_radius=pbr_light_radius,
+                shadow_steps=pbr_shadow_steps,
+                bloom_sigma=bloom_sigma,
+                bloom_strength=bloom_strength,
+            )
+            k_used = moge_intrinsics if isinstance(intrinsic, str) else intrinsic
+            rows = (
+                torch.as_tensor(surgical, device=device).bool().view(-1)
+                if surgical is not None
+                else torch.zeros(B, dtype=torch.bool, device=device)
+            )
+            # Everyday and endoscopic rows have different scene models; each
+            # group renders on its own and the rows are put back in order.
+            parts = []
+            for mask, opts in (
+                (~rows, mh.material_options(material_options)),
+                (rows, sh.surgical_options(material_options, surgical_options)),
+            ):
+                if bool(mask.any()):
+                    idx = mask.nonzero()[:, 0]
+                    sel = (lambda x: x) if bool(mask.all()) else (lambda x: x[idx])
+                    parts.append((idx, self._forward_ggx_material(
+                        sel(rgb), sel(depth), sel(normals), sel(k_used), options=opts, **kw
+                    )))  # fmt: skip
+            result = parts[0][1] if len(parts) == 1 else _merge_rows(parts, B)
+            return self._finish_highlight_result(
+                result,
+                rgb,
+                pol,
+                return_dataset_highlights,
+                dataset_highlight_threshold,
+                dataset_highlight_dilation,
+                dataset_highlight_use_luminance,
             )
         if rendering_model == "ggx":
             result = self._forward_ggx(
@@ -1741,6 +1815,359 @@ class HighlightRender(nn.Module):
             light_color=lights[0][2],
             n_lights=1 + weights.sum(1).long(),
             rendering_model="ggx",
+        )
+
+    def material_prior(self, path, device):
+        """Lazily loaded DMS46 segmenter, kept out of state_dict/checkpoints."""
+        prior = getattr(self, "_material_prior", None)
+        if prior is None or getattr(self, "_material_prior_path", None) != path:
+            prior = MaterialPrior(path).to(device)
+            object.__setattr__(self, "_material_prior", prior)
+            object.__setattr__(self, "_material_prior_path", path)
+        return prior.to(device)
+
+    def _forward_ggx_material(
+        self,
+        rgb,
+        depth,
+        normals,
+        intrinsic,
+        *,
+        num_lights,
+        color_jitter,
+        light_radius,  # unused: the source size is angular (LIGHT_ANGULAR_RADIUS)
+        shadow_steps,
+        bloom_sigma,  # unused: per-image glare from BLOOM_SIGMA / BLOOM_STRENGTH
+        bloom_strength,
+        options=None,
+    ):
+        """GGX highlights only on glossy materials, lights aimed at them (utilities/material_highlights.py)."""
+        opts = mh.material_options(options)
+        # Endoscopic rows: headlight at the scope tip, wet-tissue materials.
+        surgical = opts.get("DOMAIN") == "surgical"
+        b, _, h, w = rgb.shape
+        device = rgb.device
+        scale_px = h / 448.0
+        # Coarse passes (calibration, guided-filter coefficients) run at ~448 px.
+        coarse = int(opts["CALIBRATION_STRIDE"]) or max(1, int(round(scale_px)))
+        with torch.autocast(device_type=device.type, enabled=False):
+            # Materials at the segmenter's ~512 px; only the final maps are upsampled.
+            probs = self.material_prior(opts["MODEL"], device)(rgb, native=True)
+            if surgical:
+                # No panes in the body: DMS46 "water"/"glass" on tissue is a wet film.
+                maps = sh.surgical_material_maps(probs, rgb, opts)
+                transparent = filled = torch.zeros_like(maps["spec_weight"])
+            else:
+                maps = sample_material_maps(
+                    probs,
+                    gloss_scale=float(opts["GLOSS_SCALE"]),
+                    roughness_variation=float(opts["ROUGHNESS_VARIATION"]),
+                )
+                transparent, filled = fill_transparent(
+                    maps, probs, float(opts["TRANSPARENT_MAX_HOLE"])
+                )
+            del probs
+            maps["transparent"], maps["filled"] = transparent, filled
+            maps = upsample_maps(maps, (h, w))
+            transparent, filled = maps.pop("transparent"), maps.pop("filled")
+            # Same materials, sharper or broader lobes from image to image.
+            rough_scale = mh.log_uniform(opts["ROUGHNESS_SCALE"], b, device).view(b, 1, 1, 1)
+            maps["roughness"] = (maps["roughness"] * rough_scale).clamp(0.02, 1)
+            depth = torch.nan_to_num(depth.float())
+            valid = (
+                (depth > 0)
+                & torch.isfinite(normals).all(1, keepdim=True)
+                & (normals.square().sum(1, keepdim=True) > 1e-8)
+            )
+            edge = mh.occlusion_edges(
+                depth,
+                valid,
+                float(opts["EDGE_THRESHOLD"]),
+                int(round(float(opts["EDGE_DILATION"]) * scale_px)),
+            )
+            # Depth edges inside a pane belong to the scene behind the glass.
+            edge = edge & ~((transparent > 0.5) & valid)
+            n = mh.smooth_normals(
+                normals, edge, float(opts["NORMAL_SMOOTHING"]) * scale_px
+            )
+            points = self.backproject_depth(depth, intrinsic.float())
+            radius_px = int(round(float(opts["GUIDED_RADIUS"]) * scale_px))
+            if bool((transparent > 0.5).any()):
+                snapped = mh.guided_filter(
+                    mh.grey(rgb), transparent, radius_px, float(opts["GUIDED_EPS"]), coarse
+                ).clamp(0, 1)
+                # Edge snapping refines a pane's border; it must not carve what is
+                # seen through the pane (a fish has strong edges) out of its
+                # confident interior, nor filled see-through holes.
+                transparent = torch.where(transparent > 0.85, torch.maximum(snapped, transparent), snapped)
+                transparent = torch.maximum(transparent, filled)
+                rays = self.backproject_depth(torch.ones_like(depth), intrinsic.float())
+                pane, coherence, plane_points = mh.pane_normals(
+                    n, transparent > 0.5, points=points, rays=rays, weight=valid
+                )
+                # Pane membership is decided hard and only feathered spatially: a
+                # soft weight from uncertain class probabilities would put the
+                # blend band (no highlight) in the middle of the glass.
+                hard = ((transparent > 0.5) & (coherence < float(opts["PANE_COHERENCE"]))) | (filled > 0.5)
+                flatten = mh._blur(hard.float(), 1.0 * scale_px)
+                # What is seen through a hole in the pane (a fish) takes the pane's normal.
+                flatten = torch.maximum(flatten, filled)
+                n = F.normalize(n + flatten * (pane - n), dim=1, eps=1e-6)
+                # The blend band sweeps the normal through every orientation
+                # between pane and surroundings: a thin false highlight line.
+                band = (flatten > 0.05) & (flatten < 0.95)
+                edge = edge | (F.max_pool2d(band.float(), 3, stride=1, padding=1) > 0)
+                # Positions too: depth on a pane is the scene behind the glass.
+                # Pixels without valid depth inside a pane get the plane (the
+                # depth model often gives up on glass), not a hole in the gloss.
+                inside = (flatten > 0.5) & (transparent > 0.5)
+                plane_points = torch.where(
+                    valid | inside, plane_points, torch.zeros_like(plane_points)
+                )
+                points = torch.where(inside & ~valid, plane_points, points)
+                points = points + flatten * (plane_points - points) * valid
+                valid = valid | inside
+                depth = torch.where(valid, points[:, 2:3], depth)
+                edge = edge & ~(inside & (flatten > 0.95))
+            spec_weight = mh.refine_gloss_mask(
+                maps["spec_weight"],
+                rgb,
+                int(round(float(opts["MASK_OPENING"]) * scale_px)),
+                radius_px,
+                float(opts["GUIDED_EPS"]),
+                coarse,
+            )
+            spec_weight = torch.maximum(spec_weight, maps["spec_weight"] * filled)
+            crease = mh.normal_creases(
+                n,
+                float(opts["CREASE_THRESHOLD"]),
+                max(1, int(round(scale_px))),
+            ) & (transparent <= 0.5)
+            edge = edge | crease
+            # Feathered suppression: a binary cut leaves a hard dark gap.
+            keep = (1 - mh._blur(edge.float(), float(opts["FEATHER"]) * scale_px)).clamp(0, 1)
+            spec_weight = mh._blur(spec_weight, float(opts["FEATHER"]) * scale_px * 0.5) * keep * (~edge).float()
+            if surgical:
+                # Vignetting at the scope border reads as a slope to shape from shading.
+                spec_weight = spec_weight * sh.fov_fade(maps["fov"], float(opts["FOV_EDGE_FADE"]) * scale_px)
+            scale = (
+                torch.where(valid, depth, 0).sum((-2, -1), keepdim=True)
+                / valid.sum((-2, -1), keepdim=True).clamp_min(1)
+            ).clamp_min(1e-3)
+            points_n = torch.nan_to_num(points) / scale
+            cos_view = (n * F.normalize(-points_n, dim=1, eps=1e-6)).sum(
+                1, keepdim=True
+            )
+            score = mh.glossy_score(
+                spec_weight,
+                maps["roughness"],
+                edge,
+                cos_view,
+                float(opts["MIN_COS_VIEW"]),
+            )
+            # Shading normals: geometry plus relief read from image detail on
+            # textured materials (lights are still aimed with the geometric normals).
+            bump_on = (torch.rand(b, device=device) < float(opts["BUMP_PROB"])).float()
+            bump_amount = maps["bump"] * (
+                mh.log_uniform(opts["BUMP_STRENGTH"], b, device) * bump_on
+            ).view(b, 1, 1, 1)
+            n_shade = mh.bump_normals(n, rgb, bump_amount, scale_px)
+            if surgical:
+                # Tissue: shape from the image's shading under the scope light,
+                # a little smoothed geometry, optional texture glints.
+                # Instruments keep the geometric (+ bump) normals.
+                rays = self.backproject_depth(torch.ones_like(depth), intrinsic.float())
+                view = F.normalize(-rays, dim=1, eps=1e-6)
+                n_tissue, shape_confidence = sh.shading_normals(
+                    rgb,
+                    maps["fov"],
+                    view,
+                    mh.log_uniform(opts["SHADE_SIGMA"], b, device),
+                    mh.log_uniform(opts["SHADE_REF_SIGMA"], b, device),
+                    mh.uniform(opts["SHADE_GAIN"], b, device),
+                    scale_px,
+                    ridge_length=mh.log_uniform(opts["RIDGE_LENGTH"], b, device),
+                )
+                n_geo = F.normalize(mh._blur(n, float(opts["GEOMETRY_SMOOTHING"]) * scale_px), dim=1, eps=1e-6)
+                blend = mh.uniform(opts["GEOMETRY_BLEND"], b, device).view(b, 1, 1, 1)
+                n_tissue = F.normalize(n_tissue + blend * (n_geo - n_tissue), dim=1, eps=1e-6)
+                glint_on = (torch.rand(b, device=device) < float(opts["GLINT_PROB"])).float()
+                glint = (mh.log_uniform(opts["GLINT_SLOPE"], b, device) * glint_on).view(b, 1, 1, 1)
+                n_tissue = sh.tilt_normals(n_tissue, sh.texture_slope(rgb, maps["fov"], scale_px), glint)
+                n_shade = F.normalize(n_tissue + maps["metallic"] * (n_shade - n_tissue), dim=1, eps=1e-6)
+            glossy_fraction = (score > 0).float().mean((1, 2, 3))
+            has_highlight = glossy_fraction >= float(opts["MIN_GLOSSY_FRACTION"])
+            tint = (
+                mh.metal_tint(rgb, maps["metallic"])
+                if bool((maps["metallic"] > 0.01).any())
+                else None
+            )
+            k, extra = _resolve_num_lights(opts["NUM_LIGHTS"] if surgical else num_lights, b, device)
+            exposure = mh.log_uniform(opts["EXPOSURE"], b, device)
+            kernel = getattr(self, "specular_kernel", render_specular)
+            shading = dict(
+                f0=maps["f0"],
+                intensity=1.0,
+                material_variation=0.0,
+                shadow_steps=int(shadow_steps),
+                max_normal_variance=float(opts["MAX_NORMAL_VARIANCE"]),
+            )
+
+            grazing_score = score * (1 - cos_view).clamp(0, 1).square()
+
+            def sub(x):  # coarse grid by striding: no averaging across edges
+                return None if x is None else x[..., ::coarse, ::coarse]
+
+            k_coarse = intrinsic.float().clone()
+            k_coarse[:, :2] = k_coarse[:, :2] / coarse
+            k_coarse[:, :2, 2] = (intrinsic[:, :2, 2].float() + 0.5) / coarse - 0.5
+            coarse_inputs = dict(
+                shading,
+                f0=sub(maps["f0"]),
+                roughness=sub(maps["roughness"]),
+                spec_weight=sub(spec_weight),
+                specular_color=sub(tint),
+            )
+            if surgical:
+                # Typical film roughness, for the exposure dimming below.
+                w_gloss = spec_weight.flatten(1)
+                r_surgical = (maps["roughness"].flatten(1) * w_gloss).sum(1) / w_gloss.sum(1).clamp_min(1e-6)
+            lights, first = [], None
+            for i in range(k):
+                angular = mh.log_uniform(opts["LIGHT_ANGULAR_RADIUS"], b, device)
+                if surgical:
+                    # The source sits at the scope tip, next to the lens: no
+                    # aiming, highlights land where wet tissue faces the scope.
+                    distance = torch.ones(b, device=device)
+                    pos = sh.headlight_positions(b, opts["LIGHT_OFFSET"], device)
+                    target = score.flatten(1).argmax(1)
+                else:
+                    distance = mh.uniform(opts["LIGHT_DISTANCE"], b, device)
+                    grazing = torch.rand(b, device=device) < float(opts["GRAZING_PROB"])
+                    aim = torch.where(grazing.view(b, 1, 1, 1), grazing_score, score)
+                    pos, target = mh.place_mirror_lights(
+                        points_n, n, aim, distance, float(opts["AIM_JITTER_DEG"])
+                    )
+                # Strip/tube sources: axis across the light direction, random length.
+                p_t = points_n.flatten(2).gather(2, target.view(b, 1, 1).expand(-1, 3, 1))[..., 0]
+                to_light = F.normalize(pos - p_t, dim=1, eps=1e-6)
+                axis = torch.randn(b, 3, device=device)
+                axis = F.normalize(axis - (axis * to_light).sum(1, keepdim=True) * to_light, dim=1, eps=1e-6)
+                is_tube = (torch.rand(b, device=device) < float(opts["TUBE_PROB"])).float()
+                tube_len = angular * distance * mh.log_uniform(opts["TUBE_ASPECT"], b, device) * is_tube
+                # Effective lobe width at the aimed pixel (roughness + source size).
+                r_t = (
+                    r_surgical
+                    if surgical
+                    else maps["roughness"].flatten(1).gather(1, target[:, None])[:, 0]
+                )
+                alpha_eff = (r_t.clamp(0.045, 1).pow(4) + angular.square()).sqrt()
+                dimming = (float(opts["EXPOSURE_REF_ALPHA"]) / alpha_eff).clamp(max=1)
+                # Sometimes a wide lobe stays bright: long, saturated falloffs.
+                dimming = dimming.pow(mh.uniform(opts["DIMMING_POWER"], b, device))
+                color = mh.light_colors(b, opts, device, sample_light_color)
+                if surgical:
+                    color = sh.camera_highlight_color(
+                        rgb, maps["fov"], color, float(opts["CAMERA_COLOR_PROB"]), float(opts["CAMERA_COLOR_MIN_AREA"])
+                    )
+                active = has_highlight.float()
+                if i > 0:
+                    active = active * extra[:, i - 1].float()
+                # Calibrate this light's power on a coarse render: its peak and
+                # its visible footprint are smooth statistics.
+                entry_tail = (angular * distance, (axis, tube_len))
+                rad_c, _, _, _ = kernel(
+                    sub(points),
+                    sub(n_shade),
+                    sub(depth),
+                    k_coarse,
+                    [(pos, torch.ones(b, device=device), color) + entry_tail],
+                    **coarse_inputs,
+                )
+                level = exposure if i == 0 else exposure * mh.uniform(
+                    opts["SECONDARY_EXPOSURE"], b, device
+                )
+                level = level * dimming
+                gain = level / mh.peak_radiance(rad_c, 5).clamp_min(1e-8)
+                max_area = mh.log_uniform(opts["MAX_VISIBLE_AREA"], b, device)
+                if surgical:
+                    # A large facing region keeps clipped cores and loses its
+                    # tails (dimming it would leave a faint wash): the footprint
+                    # cap concentrates the lobe instead, peak kept at level.
+                    concentration = sh.concentration_power(
+                        rad_c * gain.view(b, 1, 1, 1), level, max_area, float(opts["VISIBLE_LEVEL"])
+                    )
+                    gain = gain * active
+                else:
+                    cap = mh.core_area_gain(rad_c, max_area, float(opts["VISIBLE_LEVEL"]))
+                    gain = torch.minimum(gain, cap) * active
+                lights.append((pos, gain, color) + entry_tail)
+                if first is None:
+                    first = (pos, target, color)
+            # One full-resolution render for all lights. Source radii differ per
+            # light, so each light carries its own radius.
+            if surgical:
+                # Highlights are as bright as the scope light reaching the tissue,
+                # and only where the shading carries shape. Final render only:
+                # the exposure calibration normalizes to the peak.
+                confidence = shape_confidence + maps["metallic"] * (1 - shape_confidence)
+                spec_weight = spec_weight * maps["lit"] * confidence
+            radiance, stokes, light_dir, view = kernel(
+                points,
+                n_shade,
+                depth,
+                intrinsic.float(),
+                lights,
+                roughness=maps["roughness"],
+                spec_weight=spec_weight,
+                specular_color=tint,
+                **shading,
+            )
+            if surgical:
+                radiance, stokes = sh.concentrate(radiance, stokes, level, concentration)
+                # Blurred like the rest of the frame (optics, demosaicing, upscaling).
+                blur = mh.log_uniform(opts["OPTICS_BLUR"], b, device) * scale_px
+                radiance, stokes = sh.optics_blur(radiance, blur), sh.optics_blur(stokes, blur)
+            # Lens veiling glare with a per-image radius and strength: from a
+            # tight core to a long halo (replaces HIGHLIGHT_BLOOM here).
+            sig = opts["BLOOM_SIGMA"]
+            lo, hi = (float(v) * scale_px for v in (sig if isinstance(sig, (list, tuple)) else (sig, sig)))
+            levels = [lo, (lo * hi) ** 0.5, hi] if hi > lo else [lo, lo * 1.5, lo * 2.25]
+            glare_sigma = mh.log_uniform(opts["BLOOM_SIGMA"], b, device) * scale_px
+            glare_strength = mh.log_uniform(opts["BLOOM_STRENGTH"], b, device)
+            radiance = mh.veiling_glare(radiance, glare_sigma, glare_strength, levels)
+            stokes = mh.veiling_glare(stokes, glare_sigma, glare_strength, levels)
+            sensor = getattr(self, "sensor_kernel", compose_sensor)
+            composed, highlight, dop, aop = sensor(rgb, radiance, stokes)
+        pos, target, color = first
+        return dict(
+            highlight=highlight,
+            specular_radiance=radiance,
+            rgb_highlighted=composed.to(rgb.dtype),
+            stokes_highlight=stokes,
+            depth=depth,
+            normals=n_shade,
+            intrinsic=intrinsic,
+            H_dop=dop,
+            H_aop=aop,
+            light_pos=pos * scale.view(b, 1),
+            pcloud=points,
+            light_dir=light_dir,
+            view_dir=view,
+            surface_roughness=maps["roughness"],
+            intensity=exposure,
+            highlight_falloff=0.0,
+            highlight_density=0.0,
+            light_color=color,
+            n_lights=(1 + extra.sum(1).long()) * has_highlight.long(),
+            rendering_model="ggx_material",
+            spec_weight=spec_weight,
+            material=maps["material"],
+            metallic=maps["metallic"],
+            occlusion_edges=edge,
+            glossy_fraction=glossy_fraction,
+            has_highlight=has_highlight,
+            light_target=target,
         )
 
     def _finish_highlight_result(

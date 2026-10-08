@@ -165,7 +165,7 @@ def build_render_kwargs(
     params["rendering_model"] = str(
         _cfg_get(config, "HIGHLIGHT_RENDERER", "blinn_phong")
     )
-    if params["rendering_model"] == "ggx":
+    if params["rendering_model"] in ("ggx", "ggx_material"):
         pbr = _as_dict(_cfg_get(config, "PBR_HIGHLIGHTS", None))
         if freeze_val_hl:
             pbr.update(_as_dict(_cfg_get(config, "VAL_PBR_HIGHLIGHTS", None)))
@@ -176,6 +176,20 @@ def build_render_kwargs(
             pbr_material_variation=float(pbr.get("MATERIAL_VARIATION", 0.2)),
             pbr_shadow_steps=int(pbr.get("SHADOW_STEPS", 0)),
         )
+    if params["rendering_model"] == "ggx_material":
+        # Material-aware highlights (utilities/material_highlights.py). Keys are
+        # DEFAULT_MATERIAL_OPTIONS names; VAL_PBR_MATERIALS overrides for eval.
+        materials = _as_dict(_cfg_get(config, "PBR_MATERIALS", None))
+        if freeze_val_hl:
+            materials.update(_as_dict(_cfg_get(config, "VAL_PBR_MATERIALS", None)))
+        params["material_options"] = materials
+        # Endoscopic rows (SURGICAL datasets): headlight + wet tissue
+        # (utilities/surgical_highlights.py). Keys are SURGICAL_DEFAULT_OPTIONS
+        # / DEFAULT_MATERIAL_OPTIONS names; VAL_PBR_SURGICAL overrides for eval.
+        surgical = _as_dict(_cfg_get(config, "PBR_SURGICAL", None))
+        if freeze_val_hl:
+            surgical.update(_as_dict(_cfg_get(config, "VAL_PBR_SURGICAL", None)))
+        params["surgical_options"] = surgical
     params["bloom_sigma"] = float(bloom.get("SIGMA", 0.0) or 0.0)
     params["bloom_strength"] = float(bloom.get("STRENGTH", 0.0) or 0.0)
     params["light_sampling_ranges"] = dict(

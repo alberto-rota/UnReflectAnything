@@ -1151,6 +1151,8 @@ class Engine:
                 highlight_result = self.add_highlights(
                     rgb=sample["diffuse"].to(self.device, non_blocking=True),
                     light_pos=random_light_pos,
+                    # Endoscopic rows get the surgical scene model (ggx_material only).
+                    surgical=sample.get("surgical"),
                     **render_kwargs,
                 )
                 # Restore RNG so frozen-eval seeding never perturbs the training stream.

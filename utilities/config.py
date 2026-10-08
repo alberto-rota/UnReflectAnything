@@ -469,6 +469,7 @@ def create_datasets_from_config(
         "DIFFUSE_DIR_NAME": "diffuse_dir_name",
         "HIGHLIGHT_DIR_NAME": "highlight_dir_name",
         "PAIRED_GT": "paired_gt",
+        "SURGICAL": "surgical",
     }
     _GENERIC_IDENTITY = {
         "root_dir": "$DATASET_DIR/PLACEHOLDER/",
@@ -480,6 +481,7 @@ def create_datasets_from_config(
         "diffuse_dir_name": "diffuse",
         "highlight_dir_name": "highlight",
         "paired_gt": False,
+        "surgical": False,
     }
 
     try:
