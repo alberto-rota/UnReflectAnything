@@ -42,10 +42,9 @@ def sweep_agent():
         if experiment is not None:
             # Sweep v3 style: the sweep picks a named arm; any other sweep
             # parameter still overrides the merged config.
-            config_dict = {
-                **build_experiment_config(config_file, experiment),
-                **config_dict,
-            }
+            config_dict = _deep_merge_config(
+                build_experiment_config(config_file, experiment), config_dict
+            )
             config_dict["WANDB_ENTITY"] = run.entity
             config_dict["WANDB_PROJECT"] = run.project
             run.config.update(config_dict, allow_val_change=True)

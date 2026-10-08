@@ -722,10 +722,13 @@ class Engine:
         # Note: extra_info is used in console logging but phase_indicator was unused
 
         # Print header with run name and status information
+        parts = self.runname.split("-")
         if "offline" in self.runname:
             printedrunname = "run"
-        else:
-            printedrunname = f"{self.runname.split('-')[0][0]}{self.runname.split('-')[1][0]}{self.runname.split('-')[2]}"
+        elif len(parts) == 3:  # W&B default "adjective-noun-N" -> "anN"
+            printedrunname = f"{parts[0][0]}{parts[1][0]}{parts[2]}"
+        else:  # e.g. sweep arms "unmix-<id>"
+            printedrunname = self.runname[:12]
 
         metricstring = align(f"{printedrunname}:", 6, "right") + epoch_batch_info
 
