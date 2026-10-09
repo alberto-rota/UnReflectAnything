@@ -11,6 +11,12 @@ Writes the per-batch validation metrics to OUT.csv.
 --identity scores the input itself as the diffuse prediction (the
 do-nothing baseline under the same masks); --weights still sets the model
 whose other outputs (highlight mask etc.) are logged.
+
+--lama PATH replaces the white-core fill of an unmix model with a frozen
+LaMa inpainter (TorchScript big-lama.pt): LaMa fills every pixel with inpaint
+weight > --lama-threshold of the model's unmixed image, then the model's own
+weight blends it in. --save-images DIR writes input | model fill | output |
+GT | inpaint weight strips every --save-every batches.
 """
 
 import argparse
@@ -27,6 +33,10 @@ def main():
     parser.add_argument("--weights", required=True)
     parser.add_argument("--out", required=True)
     parser.add_argument("--identity", action="store_true")
+    parser.add_argument("--lama")
+    parser.add_argument("--lama-threshold", type=float, default=0.01)
+    parser.add_argument("--save-images")
+    parser.add_argument("--save-every", type=int, default=20)
     args = parser.parse_args()
     sys.argv = [sys.argv[0]]
 
@@ -66,6 +76,55 @@ def main():
             return out
 
         model.forward = identity_forward
+    if args.lama:
+        lama = torch.jit.load(args.lama, map_location=device).eval()
+        forward = model.forward
+
+        def lama_forward(model_input, *a, **kw):
+            out = forward(model_input, *a, **kw)
+            if isinstance(model_input, dict):  # not the teacher-token pass
+                if "inpaint_weight" not in out:
+                    raise RuntimeError("--lama needs an unmix model (MODEL.UNMIX)")
+                # LaMa's FFTs need fp32 at non-power-of-two sizes.
+                with torch.autocast(device_type="cuda", enabled=False):
+                    weight = out["inpaint_weight"].float()
+                    unmixed = out["diffuse_unmixed"].float()
+                    hole = (weight > args.lama_threshold).float()
+                    fill = lama(unmixed.clamp(0, 1), hole).clamp(0, 1)
+                    out["diffuse_model_fill"] = out["diffuse"]
+                    out["diffuse"] = weight * fill + (1 - weight) * unmixed
+            return out
+
+        model.forward = lama_forward
+    if args.save_images:
+        from torchvision.utils import save_image
+
+        from utilities import engine_helpers
+
+        out_dir = Path(args.save_images)
+        out_dir.mkdir(parents=True, exist_ok=True)
+        compute = engine_helpers.compute_eval_metrics
+        seen = [0]
+
+        def compute_and_save(pred, gt, *a, **kw):
+            if seen[0] % args.save_every == 0:
+                tiles = [
+                    gt["rgb_highlighted"],
+                    pred.get("diffuse_model_fill", pred["diffuse"]),
+                    pred["diffuse"],
+                    gt["diffuse"],
+                    pred.get("inpaint_weight", torch.zeros_like(gt["diffuse"][:, :1])),
+                ]
+                h, w = gt["diffuse"].shape[-2:]
+                tiles = [
+                    torch.nn.functional.interpolate(t[:1].float(), size=(h, w)).expand(-1, 3, -1, -1)
+                    for t in tiles
+                ]
+                save_image(torch.cat(tiles, dim=-1).clamp(0, 1), out_dir / f"{seen[0]:03d}.png")
+            seen[0] += 1
+            return compute(pred, gt, *a, **kw)
+
+        engine_helpers.compute_eval_metrics = compute_and_save
     engine = Engine(
         model=model,
         dataset=create_datasets_from_config(config),
