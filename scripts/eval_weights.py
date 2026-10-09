@@ -7,6 +7,10 @@
 validation loop, masks and metrics are the recipe's, so weights from different
 runs are graded on identical pixels. No W&B, no MLCP, no checkpoint writes.
 Writes the per-batch validation metrics to OUT.csv.
+
+--identity scores the input itself as the diffuse prediction (the
+do-nothing baseline under the same masks); --weights still sets the model
+whose other outputs (highlight mask etc.) are logged.
 """
 
 import argparse
@@ -22,6 +26,7 @@ def main():
     parser.add_argument("arm", nargs="?")
     parser.add_argument("--weights", required=True)
     parser.add_argument("--out", required=True)
+    parser.add_argument("--identity", action="store_true")
     args = parser.parse_args()
     sys.argv = [sys.argv[0]]
 
@@ -51,6 +56,16 @@ def main():
     model = create_model_from_config(config, device)
     state = torch.load(args.weights, map_location="cpu", mmap=True, weights_only=False)
     load_warm_start(model, state.get("model_state_dict", state))
+    if args.identity:
+        forward = model.forward
+
+        def identity_forward(model_input, *a, **kw):
+            out = forward(model_input, *a, **kw)
+            if isinstance(model_input, dict):  # not the teacher-token pass
+                out["diffuse"] = model_input["rgb"]
+            return out
+
+        model.forward = identity_forward
     engine = Engine(
         model=model,
         dataset=create_datasets_from_config(config),

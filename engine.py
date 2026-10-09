@@ -1053,6 +1053,12 @@ class Engine:
 
         # Get image logging frequency from config
         image_log_interval = self.config.get("IMAGE_LOG_INTERVAL", 20)
+        if not is_training:
+            # Eval images are frozen (strided subset, seeded highlights), so a
+            # denser interval shows the same images every epoch.
+            image_log_interval = self.config.get(
+                "VAL_IMAGE_LOG_INTERVAL", image_log_interval
+            )
         validation_limit = (
             int(self.config.get("MAX_VALIDATION_BATCHES", 0) or 0)
             if phase == "Validation"
@@ -1864,6 +1870,9 @@ class Engine:
         """
 
         def add_image_fn(viz_dict, key, tensor, caption, bi, ph, ti):
+            if ph in ("Validation", "Test") and key.endswith("Comparison_panel"):
+                # One key per frozen eval image: each can be followed across epochs.
+                key = f"{key}/{bi:03d}"
             self._add_image_safely(viz_dict, key, tensor, caption, bi, ph, ti)
 
         return engine_viz.create_visualization_images(
@@ -2380,7 +2389,7 @@ class Engine:
         test_idx: Optional[int] = None,
     ):
         """Add image to viz dict and log to wandb and MLCP."""
-        if key.endswith("Comparison_panel") and self._is_main_process():
+        if "Comparison_panel" in key and self._is_main_process():
             log_key = key
             if isinstance(phase, str) and not key.startswith(
                 ("Training/", "Validation/", "Test/")

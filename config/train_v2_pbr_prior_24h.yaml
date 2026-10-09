@@ -147,7 +147,9 @@ parameters:
   WANDB_LOG_INTERVAL:
     value: 10
   IMAGE_LOG_INTERVAL:
-    value: 300
+    value: 50  # training panels: ~36 per 1800-batch epoch
+  VAL_IMAGE_LOG_INTERVAL:
+    value: 20  # 10 frozen val images per epoch (and test), one W&B key each
   MODEL_WATCHER_FREQ_WANDB:
     value: 500
   MLCP_ENABLED:
