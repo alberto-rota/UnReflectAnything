@@ -298,6 +298,16 @@ def upsample_maps(maps: Dict[str, torch.Tensor], size) -> Dict[str, torch.Tensor
     return out
 
 
+def gloss_probability(probs: torch.Tensor) -> torch.Tensor:
+    """Expected P(glossy) [B,1,H,W] from class probabilities, without the per-image draw.
+
+    Near 0 on materials that cannot hold a visible highlight (fabric, paper,
+    sky, stone, foliage...), so a bright pixel there is not a specular one.
+    """
+    p = _table(probs.device)[0]
+    return torch.einsum("c,bchw->bhw", p, probs).unsqueeze(1)
+
+
 TRANSPARENT_OR_MIRROR = ("glass", "clearplastic", "water", "mirror", "ice")
 
 

@@ -347,6 +347,13 @@ def create_model_from_config(
             ),
             "grow": int(unmix_config.get("GROW", 3)),
             "feather": int(unmix_config.get("FEATHER", 6)),
+            # Inpaint every patch holding a lost (clipped) pixel, not only
+            # the predicted/teacher hole.
+            "cover_lost": bool(unmix_config.get("COVER_LOST", False)),
+            # Soft ramp (px) at replaced-patch borders instead of a hard cut.
+            "patch_feather": int(unmix_config.get("PATCH_FEATHER", 0)),
+            # Feather without the step at the core edge (legacy has one).
+            "smooth_feather": bool(unmix_config.get("SMOOTH_FEATHER", False)),
         }
         # JEPA latent student (LoRA context encoder). Default off.
         from latent_student import latent_student_cfg_from_config

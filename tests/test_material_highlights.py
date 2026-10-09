@@ -141,3 +141,15 @@ class MaterialHighlightTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+def test_gloss_probability_separates_matte_from_glossy():
+    import torch
+
+    from utilities.material_prior import DMS46_CLASSES, gloss_probability
+
+    probs = torch.zeros(1, len(DMS46_CLASSES), 1, 2)
+    probs[0, DMS46_CLASSES.index("fabric"), 0, 0] = 1
+    probs[0, DMS46_CLASSES.index("glass"), 0, 1] = 1
+    g = gloss_probability(probs)[0, 0, 0]
+    assert g[0] < 0.1 and g[1] > 0.9

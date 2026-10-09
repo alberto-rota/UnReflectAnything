@@ -1,0 +1,60 @@
+# Round 5: fix what the royal-planet-18 (r4) evaluation found, on the r4 recipe.
+#
+# Found (2026-10-09, scripts/eval_weights.py on synthetic val + Hypersim real pairs):
+#   1. Blocky squares at repair borders: the inpaint weight was cut by the
+#      16 px replaced-patch mask, and its feather jumped from ~0.46 to 1 at the
+#      clipped-core edge (a visible outline around every repair).
+#      -> UNMIX.COVER_LOST: every patch holding a lost pixel is inpainted;
+#         PATCH_FEATHER: soft ramp across patch borders; SMOOTH_FEATHER: the
+#         feather reaches 1 at the core edge, no step.
+#   2. Magenta/blue fringes beside repairs: in unclipped pixels the predicted
+#      radiance took the surface colour (red floor -> too much red removed).
+#      -> WEIGHT_RADIANCE_CHROMA: chromaticity L1 of the radiance wherever it
+#         is visible, independent of its strength.
+#   3. On real images the repairs hurt more than they helped (LPIPS around
+#      repairs: input 0.146, model 0.204): lamps, curtains, windows were
+#      "repaired"; broad floor/glass reflections were left. Bright photo
+#      pixels were excluded from all supervision, so nothing taught the
+#      detector that bright != specular.
+#      -> MATTE_BRIGHT_NEGATIVES: bright pixels on materials that cannot shine
+#         (DMS46: fabric, paper, sky, stone, ceiling tile...; gloss prior < 0.1)
+#         are supervised as clean (train only).
+#      -> Hypersim real-specular pairs sampled 1.5 -> 4.0 (of ~12 -> ~14.5).
+# Warm start: royal-planet-18 best EMA (all modules present).
+#
+# Launch (shared GB10, 40 GB GPU cap):
+#   setsid nohup scripts/launch_capped.sh tmp/v2_r5/train.log \
+#     config/train_v2_r5.yaml > /dev/null 2>&1 < /dev/null &
+BASE_CONFIG: train_v2_overnight_r4.yaml
+
+parameters:
+  NOTES:
+    value: "v2 r5: r4 + lost-patch coverage, soft patch/core feathers, radiance chroma loss, matte-bright negatives, Hypersim x2.7; warm start royal-planet-18"
+  INIT_WEIGHTS:
+    value: "$RESULTS_DIR/royal-planet-18/models/full_model_weights.pt"
+
+  MODEL:
+    value:
+      UNMIX:
+        COVER_LOST: True
+        PATCH_FEATHER: 8
+        SMOOTH_FEATHER: True
+
+  WEIGHT_RADIANCE_CHROMA:
+    value: 0.5
+  RADIANCE_CHROMA_MIN:
+    value: 0.03  # summed linear radiance where its colour is graded
+
+  MATTE_BRIGHT_NEGATIVES:
+    value:
+      ENABLED: True
+      MAX_GLOSS: 0.1  # expected P(glossy) below which a material cannot shine
+      ERODE: 9  # px margin at material borders
+
+  DATASET_SAMPLING:
+    value:
+      SAMPLES_PER_EPOCH: 2400
+      WEIGHTS:
+        HYPERSIM: 4.0
+  EPOCHS:
+    value: 3  # short confirmation run: ~0.8 h/epoch alone on the GB10, ~3 h/epoch with other jobs on the GPU

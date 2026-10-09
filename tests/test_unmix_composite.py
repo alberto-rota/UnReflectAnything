@@ -14,6 +14,7 @@ def _composite_owner(**cfg):
     owner = types.SimpleNamespace(
         unmix_cfg={"enabled": True, **cfg}, pixel_refiner=None
     )
+    owner._unmix_lost = lambda *a: Model._unmix_lost(owner, *a)
     return lambda *a: Model._unmix_composite(owner, *a)
 
 
@@ -94,3 +95,55 @@ def test_unmix_losses_and_dataset_hole_bound():
     pred["diffuse"] = clean.clone()
     loss._unmix_losses(out, pred, gt, torch.ones(b, 1, h, w))
     assert out["DatasetHoleBrightness"] == 0
+
+
+def test_patch_feather_removes_square_steps():
+    # Lost region crossing into a patch that was not replaced.
+    clean = torch.full((1, 3, 64, 64), 0.6)
+    radiance = torch.zeros(1, 3, 64, 64)
+    radiance[..., 20:44, 20:44] = 1.0
+    highlighted, _, _, _ = compose_sensor(clean, radiance, torch.zeros(1, 3, 64, 64))
+    patches = torch.zeros(1, 1, 4, 4)
+    patches[..., :, :2] = 1  # left half replaced (16 px patches)
+    hard = _composite_owner()(highlighted, clean, radiance, patches)["inpaint_weight"]
+    soft = _composite_owner(patch_feather=6, smooth_feather=True)(
+        highlighted, clean, radiance, patches
+    )[
+        "inpaint_weight"
+    ]
+    row = 32
+    assert hard[0, 0, row, 31] == 1 and hard[0, 0, row, 32] == 0  # hard cut at x=32
+    step_soft = (soft[0, 0, row, 1:] - soft[0, 0, row, :-1]).abs().max()
+    assert step_soft < 0.2
+    assert soft[0, 0, row, 24] == 1  # interior untouched
+
+
+def test_radiance_chroma_loss_grades_tint_not_strength():
+    loss = UnReflectLoss(weight_radiance_chroma=1.0)
+    b, h, w = 1, 8, 8
+    target = torch.zeros(b, 3, h, w)
+    target[..., 2:6, 2:6] = torch.tensor([0.05, 0.05, 0.05]).view(1, 3, 1, 1)  # faint white
+    gt = {"radiance_target": target}
+    valid = torch.ones(b, 1, h, w)
+
+    def chroma(pred_rgb):
+        pred = {"radiance": target * 0 + pred_rgb.view(1, 3, 1, 1) * (target > 0)}
+        return float(loss._unmix_losses({}, pred, gt, valid)["RadianceChroma"])
+
+    assert chroma(torch.tensor([0.10, 0.10, 0.10])) < 1e-6  # brighter, same colour
+    assert chroma(torch.tensor([0.08, 0.04, 0.03])) > 0.2  # warm tint
+
+
+def test_smooth_feather_has_no_step_at_core_edge():
+    from models import UnReflect_Model_TokenInpainter as Model
+
+    clean = torch.full((1, 3, 64, 64), 0.6)
+    radiance = torch.zeros(1, 3, 64, 64)
+    radiance[..., 20:44, 20:44] = 1.0
+    highlighted, _, _, _ = compose_sensor(clean, radiance, torch.zeros(1, 3, 64, 64))
+    owner = types.SimpleNamespace(
+        unmix_cfg={"enabled": True, "grow": 3, "feather": 6, "smooth_feather": True}
+    )
+    row = Model._unmix_lost(owner, highlighted, radiance)[0, 0, 32]
+    assert (row[1:] - row[:-1]).abs().max() < 0.2
+    assert row[32] == 1 and row[0] == 0

@@ -305,6 +305,10 @@ class Engine:
             ),
             highlight_fp_dilation=int(self.config.get("INPAINT_MASK_DILATION", 3)),
             weight_radiance=float(self.config.get("WEIGHT_RADIANCE", 0.0) or 0.0),
+            weight_radiance_chroma=float(
+                self.config.get("WEIGHT_RADIANCE_CHROMA", 0.0) or 0.0
+            ),
+            radiance_chroma_min=float(self.config.get("RADIANCE_CHROMA_MIN", 0.03)),
             weight_unmix=float(self.config.get("WEIGHT_UNMIX", 0.0) or 0.0),
             weight_diffuse_region=float(
                 self.config.get("WEIGHT_DIFFUSE_REGION", 0.0) or 0.0
@@ -1175,6 +1179,30 @@ class Engine:
                 # 1 if pixel provides supervision, 0 if not. This already excludes
                 # the dilated dataset-highlight region, which has no clean teacher.
                 pixel_supervision_mask = highlight_result["pixel_supervision_mask"]
+                matte_negative_fraction = 0.0
+                # A bright photo pixel may be a real highlight, so it has no
+                # label. On a material that cannot shine (fabric, paper, sky,
+                # stone...) it cannot be one: supervise it as clean, so lamps,
+                # curtains and sky become negatives for detector and radiance.
+                # Training only: eval masks stay comparable across recipes.
+                matte_cfg = self.config.get("MATTE_BRIGHT_NEGATIVES", {}) or {}
+                if (
+                    is_training
+                    and matte_cfg.get("ENABLED", False)
+                    and "gloss_prior" in highlight_result
+                ):
+                    glossy = (
+                        highlight_result["gloss_prior"]
+                        >= float(matte_cfg.get("MAX_GLOSS", 0.1))
+                    ).float()
+                    k = int(matte_cfg.get("ERODE", 9)) | 1
+                    # Keep a margin at material borders (soft segmentation).
+                    matte = F.max_pool2d(glossy, k, 1, k // 2) == 0
+                    readmitted = matte & ~pixel_supervision_mask.bool()
+                    matte_negative_fraction = readmitted.float().mean()
+                    pixel_supervision_mask = (
+                        pixel_supervision_mask.bool() | matte
+                    ).to(pixel_supervision_mask.dtype)
 
                 ### HOLE MASKS: Control which pixels and patches are to be inpainted.
                 # With unpaired RGB photos, the new recipe repairs known
@@ -1487,6 +1515,8 @@ class Engine:
                     )
                     .mean()
                     .item(),
+                    # Bright photo pixels on matte materials supervised as clean.
+                    "Masks/matte_negative_fraction": float(matte_negative_fraction),
                     "HyperParameters/LR": self.optimizer.param_groups[0]["lr"],
                     "HyperParameters/HighlightCurriculum": curriculum_progress(
                         self.config, self.step["epoch"]

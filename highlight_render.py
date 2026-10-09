@@ -21,6 +21,7 @@ from utilities import surgical_highlights as sh
 from utilities.material_prior import (
     MaterialPrior,
     fill_transparent,
+    gloss_probability,
     sample_material_maps,
     upsample_maps,
 )
@@ -1866,10 +1867,17 @@ class HighlightRender(nn.Module):
                 transparent, filled = fill_transparent(
                     maps, probs, float(opts["TRANSPARENT_MAX_HOLE"])
                 )
+            # Material-only gloss probability: the engine may label bright
+            # pixels on matte materials as clean (MATTE_BRIGHT_NEGATIVES).
+            # Endoscopic rows have no such prior (wet tissue shines anywhere).
+            maps["gloss_prior"] = (
+                torch.ones_like(probs[:, :1]) if surgical else gloss_probability(probs)
+            )
             del probs
             maps["transparent"], maps["filled"] = transparent, filled
             maps = upsample_maps(maps, (h, w))
             transparent, filled = maps.pop("transparent"), maps.pop("filled")
+            gloss_prior = maps.pop("gloss_prior")
             # Same materials, sharper or broader lobes from image to image.
             rough_scale = mh.log_uniform(opts["ROUGHNESS_SCALE"], b, device).view(b, 1, 1, 1)
             maps["roughness"] = (maps["roughness"] * rough_scale).clamp(0.02, 1)
@@ -2162,6 +2170,7 @@ class HighlightRender(nn.Module):
             n_lights=(1 + extra.sum(1).long()) * has_highlight.long(),
             rendering_model="ggx_material",
             spec_weight=spec_weight,
+            gloss_prior=gloss_prior,
             material=maps["material"],
             metallic=maps["metallic"],
             occlusion_edges=edge,

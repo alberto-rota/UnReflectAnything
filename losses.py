@@ -129,6 +129,8 @@ class UnReflectLoss(nn.Module):
         hlreg_mask_dataset_highlights: bool = False,
         # Unmix-then-inpaint recipe (all need the UNMIX ground-truth maps).
         weight_radiance: float = 0.0,  # L1 on predicted linear radiance
+        weight_radiance_chroma: float = 0.0,  # Chromaticity L1 where radiance is visible
+        radiance_chroma_min: float = 0.03,  # summed linear radiance that counts as visible
         weight_unmix: float = 0.0,  # L1 of srgb(lin(x) - r) vs clean
         weight_diffuse_region: float = 0.0,  # L1+SSIM of the composite on the repair region
         weight_diffuse_grad_region: float = 0.0,  # Gradient L1 on the repair region
@@ -180,6 +182,8 @@ class UnReflectLoss(nn.Module):
         self.hlreg_use_logits_bce = bool(hlreg_use_logits_bce)
         self.hlreg_mask_dataset_highlights = bool(hlreg_mask_dataset_highlights)
         self.weight_radiance = float(weight_radiance or 0.0)
+        self.weight_radiance_chroma = float(weight_radiance_chroma or 0.0)
+        self.radiance_chroma_min = float(radiance_chroma_min)
         self.weight_unmix = float(weight_unmix or 0.0)
         self.weight_diffuse_region = float(weight_diffuse_region or 0.0)
         self.weight_diffuse_grad_region = float(weight_diffuse_grad_region or 0.0)
@@ -605,6 +609,7 @@ class UnReflectLoss(nn.Module):
                 "HighlightFalsePositive", 0.0
             )
         total = total + self.weight_radiance * losses["Radiance"]
+        total = total + self.weight_radiance_chroma * losses["RadianceChroma"]
         total = total + self.weight_unmix * losses["Unmix"]
         total = total + self.weight_diffuse_region * losses["DiffuseRegion"]
         total = total + self.weight_diffuse_grad_region * losses["DiffuseGradRegion"]
@@ -643,6 +648,7 @@ class UnReflectLoss(nn.Module):
         zero = pixel_supervision_mask.new_zeros((), dtype=torch.float32)
         for key in (
             "Radiance",
+            "RadianceChroma",
             "Unmix",
             "DiffuseRegion",
             "DiffuseGradRegion",
@@ -655,6 +661,19 @@ class UnReflectLoss(nn.Module):
             losses["Radiance"] = self.masked_l1_loss(
                 prediction["radiance"], ground_truth["radiance_target"], valid
             )
+            # Plain L1 barely weighs the colour of a faint highlight, yet over a
+            # dark coloured surface a tinted radiance leaves a coloured fringe
+            # after subtraction. Grade its chromaticity, independent of strength.
+            pred_r = prediction["radiance"].float()
+            target_r = ground_truth["radiance_target"].float()
+            target_sum = target_r.sum(1, keepdim=True)
+            visible = valid * (target_sum > self.radiance_chroma_min).float()
+            if visible.sum() > 0:
+                chroma_error = (
+                    pred_r / pred_r.sum(1, keepdim=True).clamp_min(1e-4)
+                    - target_r / target_sum.clamp_min(1e-4)
+                ).abs().sum(1, keepdim=True)
+                losses["RadianceChroma"] = (chroma_error * visible).sum() / visible.sum()
         if "diffuse_unmixed" in prediction and "diffuse" in ground_truth:
             # Clipped pixels belong to the inpainting path.
             unclipped = valid * (1.0 - prediction["inpaint_weight"].detach())

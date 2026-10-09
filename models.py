@@ -1628,28 +1628,15 @@ class UnReflect_Model_TokenInpainter(UnReflect_Model):
             radiance = F.interpolate(
                 radiance, size=size, mode="bilinear", align_corners=False
             )
-        x_lin = srgb_to_linear(x)
-        unmixed = linear_to_srgb((x_lin - radiance).clamp_min(0.0))
-
-        r = radiance.detach().amax(1, keepdim=True)  # [B, 1, H, W]
-        lo, hi = cfg.get("clip_range", (0.94, 0.99))
-        clipped = ((x.amax(1, keepdim=True) - lo) / max(hi - lo, 1e-6)).clamp(0, 1)
-        # A bright white surface is not lost information unless light was added.
-        clipped = clipped * (r / float(cfg.get("min_radiance", 0.05))).clamp(0, 1)
-        d_lo, d_hi = cfg.get("dominance_range", (0.85, 0.97))
-        share = r / x_lin.amax(1, keepdim=True).clamp_min(1e-4)
-        dominated = ((share - d_lo) / max(d_hi - d_lo, 1e-6)).clamp(0, 1)
-        lost = torch.maximum(clipped, dominated)
-        grow = int(cfg.get("grow", 3))
-        if grow > 0:
-            lost = F.max_pool2d(lost, 2 * grow + 1, 1, grow)
-        feather = int(cfg.get("feather", 6))
-        if feather > 0:
-            k = 2 * feather + 1
-            soft = F.avg_pool2d(lost, k, 1, feather, count_include_pad=False)
-            soft = F.avg_pool2d(soft, k, 1, feather, count_include_pad=False)
-            lost = torch.maximum(lost, soft)
+        unmixed = linear_to_srgb((srgb_to_linear(x) - radiance).clamp_min(0.0))
+        lost = self._unmix_lost(x, radiance)
         replaced = F.interpolate(patch_mask.float(), size=size, mode="nearest")
+        patch_feather = int(cfg.get("patch_feather", 0))
+        if patch_feather > 0:
+            # Centered ramp across replaced-patch borders: a hard 16 px cut
+            # shows up as squares where the lost region crosses it.
+            k = 2 * patch_feather + 1
+            replaced = F.avg_pool2d(replaced, k, 1, patch_feather, count_include_pad=False)
         weight = lost * replaced  # [B, 1, H, W] in [0, 1]
 
         result = {
@@ -1663,6 +1650,43 @@ class UnReflect_Model_TokenInpainter(UnReflect_Model):
             result["refinement_residual"] = residual
         result["diffuse"] = weight * inpainted + (1.0 - weight) * unmixed
         return result
+
+    def _unmix_lost(self, x, radiance):
+        """Grown, feathered map [B, 1, H, W] of pixels the subtraction cannot recover.
+
+        Clipped pixels where light was added, or pixels the radiance dominates.
+        ``x`` and ``radiance`` share a size.
+        """
+        cfg = self.unmix_cfg
+        x_lin = srgb_to_linear(x)
+        r = radiance.detach().amax(1, keepdim=True)  # [B, 1, H, W]
+        lo, hi = cfg.get("clip_range", (0.94, 0.99))
+        clipped = ((x.amax(1, keepdim=True) - lo) / max(hi - lo, 1e-6)).clamp(0, 1)
+        # A bright white surface is not lost information unless light was added.
+        clipped = clipped * (r / float(cfg.get("min_radiance", 0.05))).clamp(0, 1)
+        d_lo, d_hi = cfg.get("dominance_range", (0.85, 0.97))
+        share = r / x_lin.amax(1, keepdim=True).clamp_min(1e-4)
+        dominated = ((share - d_lo) / max(d_hi - d_lo, 1e-6)).clamp(0, 1)
+        lost = torch.maximum(clipped, dominated)
+        grow = int(cfg.get("grow", 3))
+        if grow > 0:
+            lost = F.max_pool2d(lost, 2 * grow + 1, 1, grow)
+        feather = int(cfg.get("feather", 6))
+        if feather > 0 and cfg.get("smooth_feather", False):
+            # Continuous ramp: 1 at the core edge down to 0 ``feather`` px out
+            # (dilate by the blur's half-support, then blur twice).
+            half = max(1, feather // 2)
+            soft = F.max_pool2d(lost, 2 * feather + 1, 1, feather)
+            for _ in range(2):
+                soft = F.avg_pool2d(soft, 2 * half + 1, 1, half, count_include_pad=False)
+            lost = torch.maximum(lost, soft)
+        elif feather > 0:
+            # Legacy: the outer ramp starts near 0.5, a step at the core edge.
+            k = 2 * feather + 1
+            soft = F.avg_pool2d(lost, k, 1, feather, count_include_pad=False)
+            soft = F.avg_pool2d(soft, k, 1, feather, count_include_pad=False)
+            lost = torch.maximum(lost, soft)
+        return lost
 
     def _resolve_inpaint_dilation(self, rgb: torch.Tensor, requested) -> int:
         """Pixel dilation applied to a predicted highlight mask.
@@ -1772,6 +1796,22 @@ class UnReflect_Model_TokenInpainter(UnReflect_Model):
                 gate = inpaint_pixel_mask(
                     source_mask, threshold, model_input_dict["inpaint_mask_dilation"]
                 ).float()
+
+        if self.unmix_cfg.get("enabled", False) and self.unmix_cfg.get(
+            "cover_lost", False
+        ):
+            # Every lost pixel must sit in a replaced patch, or its fill is
+            # cut off at the patch border and the clipped white stays.
+            radiance = outputs["radiance"]
+            x_r = x
+            if x_r.shape[-2:] != radiance.shape[-2:]:
+                x_r = F.interpolate(
+                    x_r, size=radiance.shape[-2:], mode="bilinear", align_corners=False
+                )
+            lost = self._unmix_lost(x_r, radiance) > 0.5
+            if lost.shape[-2:] != gate.shape[-2:]:
+                lost = F.interpolate(lost.float(), size=gate.shape[-2:], mode="nearest")
+            gate = torch.maximum(gate, lost.to(gate.dtype))
 
         ### Sky suppression: never inpaint detected sky. Removes sky from the
         # inpaint mask so the token inpainter leaves it untouched (the highlight
