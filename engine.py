@@ -194,6 +194,7 @@ class Engine:
             resume_id=self.mlcp_resume_id,
             enabled=bool(self.config.get("MLCP_ENABLED", True))
             and self._is_main_process(),
+            directory=self.config.get("MLCP_DIR") or None,  # default ~/.mlcp
         )
         if self.mlcp.id and self._is_main_process():
             self.logger.info(f"MLCP run: {self.mlcp.id}", context="MLCP")
@@ -224,6 +225,7 @@ class Engine:
                 context="LOSS",
             )
         check_jepa_block_masks(self.config, self._unwrap_model())
+        texture_cfg = self.config.get("TEXTURE_LOSS", {}) or {}
         self.loss = UnReflectLoss(
             weight_specular_loss=self.config.SPECULAR_LOSS_WEIGHT,
             weight_diffuse_loss=self.config.DIFFUSE_LOSS_WEIGHT,
@@ -326,6 +328,20 @@ class Engine:
                 self.config.get("WEIGHT_DATASET_HOLE_BRIGHTNESS", 0.0) or 0.0
             ),
             dataset_hole_margin=float(self.config.get("DATASET_HOLE_MARGIN", 0.05)),
+            weight_texture_perceptual=float(
+                self.config.get("WEIGHT_TEXTURE_PERCEPTUAL", 0.0) or 0.0
+            ),
+            weight_texture_gram=float(self.config.get("WEIGHT_TEXTURE_GRAM", 0.0) or 0.0),
+            weight_texture_continuation=float(
+                self.config.get("WEIGHT_TEXTURE_CONTINUATION", 0.0) or 0.0
+            ),
+            texture_cfg={
+                "core_threshold": float(texture_cfg.get("CORE_THRESHOLD", 0.5)),
+                "ring": int(texture_cfg.get("RING", 24)),
+                "ring_gap": int(texture_cfg.get("RING_GAP", 6)),
+                "min_core": int(texture_cfg.get("MIN_CORE", 64)),
+                "max_side": int(texture_cfg.get("MAX_SIDE", 512)),
+            },
         ).to(self.device)
 
         # ---- v2 optimisation features -------------------------------------
@@ -1750,13 +1766,12 @@ class Engine:
                 f"Epoch {self.step['epoch'] + 1} - Average Loss: {avg_loss:.6f}",
                 context=phase.upper(),
             )
-            self.mlcp.log({f"{phase}/epoch/Loss": avg_loss}, step=self.step["epoch"])
             self.mlcp.message(
                 f"{phase} epoch {self.step['epoch'] + 1}: average loss={avg_loss:.6f}"
             )
 
-        # Log epoch metrics to wandb (rank 0 only when DDP)
-        if self._is_main_process() and self.wandb:
+        # Epoch means to wandb and MLCP (rank 0 only when DDP)
+        if self._is_main_process() and (self.wandb or self.mlcp.run is not None):
             # For Test phase, filter using the stable column 'Step/test_idx'.
             # For Training/Validation, filter using 'Step/epoch' as before.
             if phase == "Test" and test_idx is not None:
@@ -1795,7 +1810,18 @@ class Engine:
                         ] = value
                 final_epoch_metrics[f"Step/{epoch_label}"] = self.step["epoch"]
 
-            self.wandb.log(final_epoch_metrics)
+            if self.wandb:
+                self.wandb.log(final_epoch_metrics)
+            # MLCP: one point per epoch (step = epoch index), next to epoch/Loss.
+            self.mlcp.log(
+                {
+                    key: value
+                    for key, value in final_epoch_metrics.items()
+                    if not key.startswith("Step/")
+                }
+                | {f"{phase}/{epoch_label}/Loss": avg_loss},
+                step=self.step["epoch"] if test_idx is None else test_idx,
+            )
 
         return avg_loss
 
@@ -1900,7 +1926,9 @@ class Engine:
         """
 
         def add_image_fn(viz_dict, key, tensor, caption, bi, ph, ti):
-            if ph in ("Validation", "Test") and key.endswith("Comparison_panel"):
+            if ph in ("Validation", "Test") and key.endswith(
+                ("Comparison_panel", "Core_zoom")
+            ):
                 # One key per frozen eval image: each can be followed across epochs.
                 key = f"{key}/{bi:03d}"
             self._add_image_safely(viz_dict, key, tensor, caption, bi, ph, ti)
@@ -2419,7 +2447,7 @@ class Engine:
         test_idx: Optional[int] = None,
     ):
         """Add image to viz dict and log to wandb and MLCP."""
-        if "Comparison_panel" in key and self._is_main_process():
+        if ("Comparison_panel" in key or "Core_zoom" in key) and self._is_main_process():
             log_key = key
             if isinstance(phase, str) and not key.startswith(
                 ("Training/", "Validation/", "Test/")

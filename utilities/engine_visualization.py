@@ -7,7 +7,9 @@ import gc
 import math
 from typing import Any, Callable, Optional
 
+import numpy as np
 import torch
+import torch.nn.functional as F
 
 from utilities.model import patch_mask_to_pixel_mask
 from utilities.specular_rendering import linear_to_srgb
@@ -41,6 +43,56 @@ def _prepare_img_tensor(
 
 # Type for the callback: (viz_dict, key, tensor, caption, batch_idx, phase, test_idx) -> None
 AddImageFn = Callable[[dict, str, Any, str, int, Optional[str], Optional[int]], None]
+
+
+def core_zoom_panel(
+    gt_decomposition: dict, pred_decomposition: dict, tile: int = 448, min_side: int = 96
+) -> Optional[torch.Tensor]:
+    """Full-resolution crop around the largest inpainted core of the first image.
+
+    The comparison panel shows each 896 px image at 448 px, where a flat fill
+    and a textured one look alike. This crop (input | output | GT | inpaint
+    weight, each ``tile`` px) shows the core at native or higher resolution.
+
+    Returns:
+        [3, tile, 4 * tile] in [0, 1], or None without an inpainted core.
+    """
+    weight = pred_decomposition.get("inpaint_weight")
+    source = gt_decomposition.get("rgb_highlighted")
+    output = pred_decomposition.get("diffuse")
+    target = gt_decomposition.get("diffuse")
+    if not all(isinstance(t, torch.Tensor) for t in (weight, source, output)):
+        return None
+    w = weight[0, :1].detach().float()  # [1, H, W]
+    size = source.shape[-2:]
+    if w.shape[-2:] != size:
+        w = F.interpolate(w[None], size=size, mode="bilinear")[0]
+    core = (w[0] > 0.5).cpu().numpy()
+    if core.sum() < 16:
+        return None
+    from scipy import ndimage
+
+    labels, count = ndimage.label(core)
+    largest = 1 + int(np.argmax(ndimage.sum(core, labels, range(1, count + 1))))
+    ys, xs = np.nonzero(labels == largest)
+    side = max(min_side, int(1.6 * max(np.ptp(ys), np.ptp(xs))) + 32)
+    side = min(side, int(min(size)))
+    cy, cx = int(ys.mean()), int(xs.mean())
+    y0 = int(np.clip(cy - side // 2, 0, size[0] - side))
+    x0 = int(np.clip(cx - side // 2, 0, size[1] - side))
+
+    def crop(t):
+        if not isinstance(t, torch.Tensor):
+            return torch.zeros(3, tile, tile)
+        x = t[0].detach().float().cpu()
+        if x.shape[-2:] != size:
+            x = F.interpolate(x[None], size=size, mode="bilinear")[0]
+        x = x[:3, y0 : y0 + side, x0 : x0 + side]
+        if x.shape[0] == 1:
+            x = x.expand(3, -1, -1)
+        return F.interpolate(x[None], size=(tile, tile), mode="nearest")[0].clamp(0, 1)
+
+    return torch.cat([crop(source), crop(output), crop(target), crop(w[None])], dim=-1)
 
 
 def prepare_decomposition_dicts_for_logging(
@@ -247,6 +299,17 @@ def create_visualization_images(
             phase,
             test_idx,
         )
+        zoom = core_zoom_panel(gt_decomposition, pred_decomposition)
+        if zoom is not None:
+            add_image_fn(
+                visualization_dict,
+                "images/Core_zoom",
+                zoom,
+                "Largest inpainted core: input | output | GT | inpaint weight",
+                batch_idx,
+                phase,
+                test_idx,
+            )
 
         if also_save_individual_images:
             if "recon" in pred_decomposition:

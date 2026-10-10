@@ -87,6 +87,25 @@ def resolve_distribute(config: DotMap) -> None:
     return config
 
 
+def _context_attention_cfg(cfg) -> Optional[dict]:
+    """PIXEL_REFINER.CONTEXT_ATTENTION -> ContextCopyAttention kwargs, or None (off)."""
+    if not cfg or not cfg.get("ENABLED", False):
+        return None
+    return {
+        "heads": int(cfg.get("HEADS", 4)),
+        "head_dim": int(cfg.get("HEAD_DIM", 32)),
+        "pos_freqs": int(cfg.get("POS_FREQS", 8)),
+        "max_keys": int(cfg.get("MAX_KEYS", 16384)),
+    }
+
+
+def _guided_radiance_cfg(cfg) -> Optional[dict]:
+    """UNMIX.GUIDED_RADIANCE -> {"radius", "eps"}, or None (off)."""
+    if not cfg or not cfg.get("ENABLED", False):
+        return None
+    return {"radius": int(cfg.get("RADIUS", 16)), "eps": float(cfg.get("EPS", 1e-4))}
+
+
 def create_model_from_config(
     config: DotMap,
     device: torch.device,
@@ -328,6 +347,10 @@ def create_model_from_config(
             "channels": pixel_refiner_config.get("CHANNELS", 48),
             "depth": pixel_refiner_config.get("DEPTH", 4),
             "residual_scale": pixel_refiner_config.get("RESIDUAL_SCALE", 0.25),
+            # Contextual attention: hole features copy visible texture.
+            "context_attention": _context_attention_cfg(
+                pixel_refiner_config.get("CONTEXT_ATTENTION")
+            ),
         }
         # Sky suppression (top-level SKY_SUPPRESSION; optional SKY_PARAMS dict of
         # detect_sky_mask kwargs). Default off → unchanged behaviour.
@@ -354,6 +377,10 @@ def create_model_from_config(
             "patch_feather": int(unmix_config.get("PATCH_FEATHER", 0)),
             # Feather without the step at the core edge (legacy has one).
             "smooth_feather": bool(unmix_config.get("SMOOTH_FEATHER", False)),
+            # Input-guided filter on the radiance before the subtraction.
+            "guided_radiance": _guided_radiance_cfg(
+                unmix_config.get("GUIDED_RADIANCE")
+            ),
         }
         # JEPA latent student (LoRA context encoder). Default off.
         from latent_student import latent_student_cfg_from_config

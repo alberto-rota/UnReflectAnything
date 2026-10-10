@@ -5,9 +5,13 @@ This module contains the composite UnReflectLoss class that combines multiple
 loss terms for training the reflection removal and highlight inpainting model.
 """
 
+from typing import Optional
+
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
+
+from utilities.texture_losses import TextureLoss
 from loss_utils import (
     SSIMLoss,
     MaskedL1Loss,
@@ -135,6 +139,11 @@ class UnReflectLoss(nn.Module):
         weight_diffuse_region: float = 0.0,  # L1+SSIM of the composite on the repair region
         weight_diffuse_grad_region: float = 0.0,  # Gradient L1 on the repair region
         weight_dataset_hole_brightness: float = 0.0,  # Ring-relative bound in dataset holes
+        # Texture of the inpainted core (utilities/texture_losses.py).
+        weight_texture_perceptual: float = 0.0,  # VGG feature distance to the clean core
+        weight_texture_gram: float = 0.0,  # Gram (texture statistics) vs the clean core
+        weight_texture_continuation: float = 0.0,  # Gram of core vs its visible ring
+        texture_cfg: Optional[dict] = None,  # TextureLoss kwargs
         dataset_hole_margin: float = 0.05,
         dataset_hole_ring: int = 17,
         # JEPA latent student: token loss on clean-teacher tokens OUTSIDE the
@@ -191,6 +200,16 @@ class UnReflectLoss(nn.Module):
             weight_dataset_hole_brightness or 0.0
         )
         self.dataset_hole_margin = float(dataset_hole_margin)
+        self.weight_texture_perceptual = float(weight_texture_perceptual or 0.0)
+        self.weight_texture_gram = float(weight_texture_gram or 0.0)
+        self.weight_texture_continuation = float(weight_texture_continuation or 0.0)
+        self.texture = None
+        if (
+            self.weight_texture_perceptual
+            or self.weight_texture_gram
+            or self.weight_texture_continuation
+        ):
+            self.texture = TextureLoss(**(texture_cfg or {}))
         self.dataset_hole_ring = int(dataset_hole_ring)
 
         # Component weights dictionary for easy access
@@ -617,6 +636,9 @@ class UnReflectLoss(nn.Module):
             total
             + self.weight_dataset_hole_brightness * losses["DatasetHoleBrightness"]
         )
+        total = total + self.weight_texture_perceptual * losses["TexturePerceptual"]
+        total = total + self.weight_texture_gram * losses["TextureGram"]
+        total = total + self.weight_texture_continuation * losses["TextureContinuation"]
 
         losses["total"] = total
         return losses
@@ -654,6 +676,9 @@ class UnReflectLoss(nn.Module):
             "DiffuseGradRegion",
             "DatasetHoleBrightness",
             "DatasetHoleFrac",
+            "TexturePerceptual",
+            "TextureGram",
+            "TextureContinuation",
         ):
             losses[key] = zero
         valid = pixel_supervision_mask.float()
@@ -691,6 +716,19 @@ class UnReflectLoss(nn.Module):
                 losses["DiffuseGradRegion"] = self._masked_grad_l1(
                     pred_rgb, gt_rgb, region
                 )
+        if (
+            self.texture is not None
+            and "inpaint_weight" in prediction
+            and "diffuse" in prediction
+        ):
+            losses.update(
+                self.texture(
+                    prediction["diffuse"][:, :3],
+                    prediction["inpaint_weight"],
+                    ground_truth["diffuse"][:, :3] if "diffuse" in ground_truth else None,
+                    valid,
+                )
+            )
         if "dataset_hole" in ground_truth and "diffuse" in prediction:
             hole = ground_truth["dataset_hole"].float()
             losses["DatasetHoleFrac"] = hole.mean().detach()

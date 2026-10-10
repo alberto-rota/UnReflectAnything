@@ -1,0 +1,78 @@
+# Round 6: texture in the inpainted white core.
+#
+# Found (2026-10-10, feasible-mountain-19 = r5, eval strips at 896 px):
+#   Inside fully clipped cores on textured surfaces the fill keeps 33%
+#   (synthetic) / 47% (Hypersim) of the clean image's high-frequency energy;
+#   a frozen zero-shot LaMa keeps 75% / 59%. Nothing in the recipe asks for
+#   texture there: L1, SSIM and gradient L1 are all minimised by the average
+#   of the plausible textures (a flat blob), and the refiner's 3x3 convs plus
+#   one dilated context stage can only diffuse the rim inwards.
+#   -> TEXTURE_LOSS terms (utilities/texture_losses.py), on pixels with
+#      inpaint weight > 0.5: VGG perceptual distance and Gram distance to the
+#      clean core, and Gram distance from the core to the visible ring around
+#      it in the model's own output (no clean target needed).
+#   -> PIXEL_REFINER.CONTEXT_ATTENTION: at 1/4 resolution every hole position
+#      attends over the visible positions and copies their features
+#      (contextual attention), so ring texture can reach the core centre.
+#      Zero-initialised output: the warm start is unchanged at step 0.
+#   Also from the r5 evaluation:
+#   -> composite: legacy core feather, no lost-patch coverage, PATCH_FEATHER 8
+#      (r5 as trained regressed -0.75 dB from SMOOTH_FEATHER; this setting of
+#      the r5 weights is +0.26 dB region over r4 on Hypersim).
+#   -> UNMIX.GUIDED_RADIANCE r16/eps1e-4: +0.05 dB region on Hypersim (82%).
+# New validation metrics: Texture/core_ratio, Texture/core_ratio_clipped
+# (1 = texture energy of the clean image, 0 = flat), PSNR/diffuse_core, and
+# Core_zoom panels (full-resolution crop of the largest core).
+# PSNR can drop slightly when texture comes back: a texture of the right kind
+# at the wrong phase costs more squared error than a flat mean. Judge this
+# round on Texture/* and the zoom panels, with region PSNR as a guard.
+# Warm start: feasible-mountain-19 (r5) best EMA.
+#
+# Launch (shared GB10, 40 GB GPU cap):
+#   URA_UNIT=ura-train-r6 setsid nohup scripts/launch_capped.sh tmp/v2_r6/train.log \
+#     config/train_v2_r6.yaml > /dev/null 2>&1 < /dev/null &
+BASE_CONFIG: train_v2_r5.yaml
+
+parameters:
+  NOTES:
+    value: "v2 r6: texture in the inpainted core (VGG perceptual + Gram + ring continuation losses, contextual-attention refiner), legacy feather + patch feather 8, guided radiance; warm start feasible-mountain-19"
+  INIT_WEIGHTS:
+    value: "$RESULTS_DIR/feasible-mountain-19/models/full_model_weights.pt"
+
+  MODEL:
+    value:
+      UNMIX:
+        COVER_LOST: False
+        PATCH_FEATHER: 8
+        SMOOTH_FEATHER: False
+        GUIDED_RADIANCE:
+          ENABLED: True
+          RADIUS: 16
+          EPS: 1.0e-4
+      PIXEL_REFINER:
+        CONTEXT_ATTENTION:
+          ENABLED: True
+          HEADS: 4
+          HEAD_DIM: 32
+          POS_FREQS: 8
+          MAX_KEYS: 16384  # visible positions at 1/4 res (224 x 224 = 50k), strided above this
+
+  # Raw terms are ~0.6-0.9 each at the r5 warm start (smoke, 2026-10-10);
+  # these weights put the three together near 0.45, about 2-3x DiffuseRegion,
+  # concentrated on core pixels only.
+  WEIGHT_TEXTURE_PERCEPTUAL:
+    value: 0.3
+  WEIGHT_TEXTURE_GRAM:
+    value: 0.2
+  WEIGHT_TEXTURE_CONTINUATION:
+    value: 0.1
+  TEXTURE_LOSS:
+    value:
+      CORE_THRESHOLD: 0.5  # inpaint weight that makes a pixel core
+      RING: 24  # px of visible surroundings read by the continuation term
+      RING_GAP: 6  # px skipped between core and ring (the blend band)
+      MIN_CORE: 64  # core px an image needs to be graded
+      MAX_SIDE: 512  # larger core crops are downsampled before VGG (smoke peak 36 GB of 40 at full size)
+
+  INPAINT_MASK_THRESHOLD:
+    value: 0.2

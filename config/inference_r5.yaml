@@ -1,0 +1,16 @@
+# Round-5 weights in their best evaluated composite (model config: infer_r5.yaml).
+#   .venv/bin/python inference.py --config config/inference_r5.yaml
+weights_path: "DATA/results/feasible-mountain-19/models/full_model_weights.pt"
+model_config_path: "config/infer_r5.yaml"
+model_module: "models"
+input_dir: "DATA/inference/input"  # set to your image folder
+output_dir: "DATA/inference/r5"
+batch_size: 2
+num_workers: 4
+device: "cuda"
+image_extensions: [".png", ".jpg", ".jpeg"]
+resize_output: True
+threshold: 0.2  # 0.3 on real photos where a wrong repair is worse than a kept highlight
+dilation: 5  # as trained (INPAINT_MASK_DILATION of feasible-mountain-19)
+monitor_usage: False
+composite: False  # the unmix composite already keeps unrepaired pixels

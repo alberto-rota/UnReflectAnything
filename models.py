@@ -757,12 +757,136 @@ class MaskLocalRefiner(nn.Module):
         return torch.tanh(self.head(features)) * self.residual_scale
 
 
+def guided_radiance(
+    x: torch.Tensor, radiance: torch.Tensor, radius: int, eps: float
+) -> torch.Tensor:
+    """Edge-aware smoothing of predicted radiance (guided filter, He et al. 2013).
+
+    Re-fits the radiance, in every ``2*radius+1`` window, as a linear function
+    of the full-resolution input luminance: structure the input does not have
+    (decoder noise, patch-grid ripple) is smoothed away, edges the input has
+    are kept. It does not deblur. Hypersim val, r5 weights, radius 16 / eps
+    1e-4: +0.05 dB region PSNR, better on 82% of images. Runs in fp32.
+
+    Args:
+        x: [B, 3, H, W] sRGB input in [0, 1].
+        radiance: [B, 3, H, W] predicted linear radiance.
+
+    Returns:
+        [B, 3, H, W] filtered radiance in [0, 1], dtype of ``radiance``.
+    """
+
+    def box(t):
+        return F.avg_pool2d(t, 2 * radius + 1, 1, radius, count_include_pad=False)
+
+    with torch.autocast(device_type=x.device.type, enabled=False):
+        guide = srgb_to_linear(x.float()).mean(1, keepdim=True)  # [B, 1, H, W]
+        p = radiance.float()
+        mean_i, mean_p = box(guide), box(p)
+        a = (box(guide * p) - mean_i * mean_p) / (box(guide * guide) - mean_i**2 + eps)
+        b = mean_p - a * mean_i
+        out = (box(a) * guide + box(b)).clamp(0, 1)
+    return out.to(radiance.dtype)
+
+
+class ContextCopyAttention(nn.Module):
+    """Copy features from the visible surroundings into a hole (contextual attention).
+
+    Every hole position attends over the visible positions of its own image and
+    takes a weighted sum of their features, so texture next to a highlight can
+    be continued into its clipped core; convolutions alone only diffuse the
+    rim inwards. Fourier codes of the position enter queries and keys, so the
+    attention can learn to prefer nearby context. The output projection starts
+    at zero: a warm-started refiner is unchanged until it learns to copy.
+    """
+
+    def __init__(
+        self,
+        channels: int,
+        heads: int = 4,
+        head_dim: int = 32,
+        pos_freqs: int = 8,
+        max_keys: int = 16384,
+    ):
+        super().__init__()
+        self.heads = int(heads)
+        self.head_dim = int(head_dim)
+        self.pos_freqs = int(pos_freqs)
+        self.max_keys = int(max_keys)
+        inner = self.heads * self.head_dim
+        pos_dim = 4 * self.pos_freqs
+        self.norm = nn.GroupNorm(1, channels)
+        self.to_q = nn.Linear(channels + pos_dim, inner)
+        self.to_k = nn.Linear(channels + pos_dim, inner)
+        self.to_v = nn.Linear(channels, inner)
+        self.to_out = nn.Linear(inner, channels)
+        nn.init.zeros_(self.to_out.weight)
+        nn.init.zeros_(self.to_out.bias)
+
+    def _positions(self, h: int, w: int, like: torch.Tensor) -> torch.Tensor:
+        """[h*w, 4*pos_freqs] sin/cos codes of (y, x) in [0, 1]."""
+        ys = torch.linspace(0, 1, h, device=like.device, dtype=torch.float32)
+        xs = torch.linspace(0, 1, w, device=like.device, dtype=torch.float32)
+        grid = torch.stack(torch.meshgrid(ys, xs, indexing="ij"), -1).reshape(-1, 2)
+        freqs = (2.0 ** torch.arange(self.pos_freqs, device=like.device)) * torch.pi
+        angles = grid[:, :, None] * freqs  # [h*w, 2, F]
+        codes = torch.cat([angles.sin(), angles.cos()], dim=-1).reshape(h * w, -1)
+        return codes.to(like.dtype)
+
+    def forward(self, features: torch.Tensor, hole: torch.Tensor) -> torch.Tensor:
+        """
+        Args:
+            features: [B, C, h, w].
+            hole: [B, 1, h, w] in [0, 1]; > 0.5 queries, < 0.05 keys.
+
+        Returns:
+            [B, C, h, w] features with copied context added inside the hole.
+        """
+        b, c, h, w = features.shape
+        tokens = self.norm(features).flatten(2).transpose(1, 2)  # [B, N, C]
+        pos = self._positions(h, w, tokens)  # [N, P]
+        flat_hole = hole.flatten(1)  # [B, N]
+        update = tokens.new_zeros(b, h * w, c)
+        for i in range(b):
+            queries = torch.nonzero(flat_hole[i] > 0.5).squeeze(1)
+            keys = torch.nonzero(flat_hole[i] < 0.05).squeeze(1)
+            if queries.numel() == 0 or keys.numel() == 0:
+                continue
+            if keys.numel() > self.max_keys:
+                pick = torch.linspace(
+                    0, keys.numel() - 1, self.max_keys, device=keys.device
+                ).long()
+                keys = keys[pick]
+            q = self.to_q(torch.cat([tokens[i, queries], pos[queries]], dim=-1))
+            k = self.to_k(torch.cat([tokens[i, keys], pos[keys]], dim=-1))
+            v = self.to_v(tokens[i, keys])
+            q, k, v = (
+                t.reshape(1, -1, self.heads, self.head_dim).transpose(1, 2)
+                for t in (q, k, v)
+            )  # [1, heads, n, d]
+            copied = F.scaled_dot_product_attention(q, k, v)
+            copied = copied.transpose(1, 2).reshape(-1, self.heads * self.head_dim)
+            update[i, queries] = self.to_out(copied).to(update.dtype)
+        update = update.transpose(1, 2).reshape(b, c, h, w)
+        return features + update.to(features.dtype)
+
+
 class MaskMultiScaleRefiner(nn.Module):
     def __init__(
-        self, channels: int = 48, depth: int = 4, residual_scale: float = 0.25
+        self,
+        channels: int = 48,
+        depth: int = 4,
+        residual_scale: float = 0.25,
+        context_attention: Optional[dict] = None,
     ):
         super().__init__()
         self.residual_scale = float(residual_scale)
+        # Optional copy of visible texture into the hole at 1/4 resolution.
+        self.context_attention = None
+        if context_attention:
+            self.context_attention = ContextCopyAttention(
+                channels * 4, **context_attention
+            )
         self.stem = nn.Sequential(nn.Conv2d(7, channels, 3, padding=1), nn.GELU())
         self.down1 = nn.Sequential(
             nn.Conv2d(channels, channels * 2, 3, stride=2, padding=1), nn.GELU()
@@ -806,6 +930,9 @@ class MaskMultiScaleRefiner(nn.Module):
         context = self.down2(mid)
         for block in self.context:
             context = context + block(context)
+        if self.context_attention is not None:
+            hole = F.interpolate(mask, size=context.shape[-2:], mode="area")
+            context = self.context_attention(context, hole)
         context = F.interpolate(
             context, size=mid.shape[-2:], mode="bilinear", align_corners=False
         )
@@ -1380,11 +1507,18 @@ class UnReflect_Model_TokenInpainter(UnReflect_Model):
             refiner_cls = (
                 MaskLocalRefiner if architecture == "local" else MaskMultiScaleRefiner
             )
-            self.pixel_refiner = refiner_cls(
+            refiner_kwargs = dict(
                 channels=int(pixel_refiner_cfg.get("channels", 48)),
                 depth=int(pixel_refiner_cfg.get("depth", 4)),
                 residual_scale=float(pixel_refiner_cfg.get("residual_scale", 0.25)),
             )
+            if pixel_refiner_cfg.get("context_attention"):
+                if architecture != "multiscale":
+                    raise ValueError("CONTEXT_ATTENTION needs the multiscale refiner")
+                refiner_kwargs["context_attention"] = pixel_refiner_cfg[
+                    "context_attention"
+                ]
+            self.pixel_refiner = refiner_cls(**refiner_kwargs)
         # Sky suppression: drop detected sky from the inpaint mask so the token
         # inpainter never repaints the sky (which the highlight head otherwise
         # flags as a giant highlight). A per-forward `suppress_sky` in the input
@@ -1628,8 +1762,13 @@ class UnReflect_Model_TokenInpainter(UnReflect_Model):
             radiance = F.interpolate(
                 radiance, size=size, mode="bilinear", align_corners=False
             )
-        unmixed = linear_to_srgb((srgb_to_linear(x) - radiance).clamp_min(0.0))
         lost = self._unmix_lost(x, radiance)
+        guided = cfg.get("guided_radiance")
+        if guided:
+            radiance = guided_radiance(
+                x, radiance, int(guided.get("radius", 16)), float(guided.get("eps", 1e-4))
+            )
+        unmixed = linear_to_srgb((srgb_to_linear(x) - radiance).clamp_min(0.0))
         replaced = F.interpolate(patch_mask.float(), size=size, mode="nearest")
         patch_feather = int(cfg.get("patch_feather", 0))
         if patch_feather > 0:

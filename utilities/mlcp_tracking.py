@@ -2,17 +2,15 @@
 
 from __future__ import annotations
 
-import json
-import re
-from pathlib import Path
+import io
+import sqlite3
+import time
+import uuid
 from typing import Any, Optional
 
 import torch
 import torch.nn.functional as F
 from PIL import Image
-
-_UNSAFE = re.compile(r"[^A-Za-z0-9._-]+")
-_HISTORY = 8
 
 
 class MLCPTracker:
@@ -30,7 +28,6 @@ class MLCPTracker:
         directory: Optional[str] = None,
     ) -> None:
         self.run = None
-        self.latest_images: dict[str, str] = {}
         if not enabled:
             return
         try:
@@ -65,44 +62,25 @@ class MLCPTracker:
         image: Any,
         step: Optional[int] = None,
         caption: str = "",
-        max_side: int = 1280,
+        max_side: int = 2688,
     ) -> Optional[str]:
-        """Save a panel JPEG under the MLCP media directory and record its path.
+        """Log a panel as a JPEG through MLCP's image store.
 
-        The path is written to the run log as ``image step=… key=… path=…`` so an
-        MCP client can open the file. Only the last few frames per key are kept.
+        The image is listed by MLCP's ``list_images`` / ``get_image`` tools.
+        ``max_side`` 2688 keeps the six 448 px tiles of a comparison panel at
+        full size. Returns the MLCP image id.
         """
         try:
             if self.run is None or image is None:
                 return None
-            if step is None:
-                step = int(self.run.step)
-            else:
-                step = int(step)
-            media = Path(self.run._store.path).parent / "media" / self.run.id
-            media.mkdir(parents=True, exist_ok=True)
-            filename = f"{step:08d}_{_safe_key(key)}.jpg"
-            path = media / filename
-            _write_jpeg(image, path, max_side=max_side)
-            index_path = media / "index.json"
-            index = _read_index(index_path)
-            entry = index.setdefault(key, {"latest": None, "history": []})
-            record = {"step": step, "path": str(path), "caption": caption}
-            history = [item for item in entry.get("history", []) if item.get("path") != str(path)]
-            history.append(record)
-            stale = history[:-_HISTORY]
-            entry["history"] = history[-_HISTORY:]
-            entry["latest"] = record
-            index[key] = entry
-            _write_index(index_path, index)
-            for item in stale:
-                try:
-                    Path(item["path"]).unlink(missing_ok=True)
-                except OSError:
-                    pass
-            self.latest_images[key] = str(path)
-            self.run.message(f"image step={step} key={key} path={path}")
-            return str(path)
+            step = int(self.run.step) if step is None else int(step)
+            buffer = io.BytesIO()
+            _write_jpeg(image, buffer, max_side=max_side)
+            if hasattr(self.run, "log_image"):
+                return self.run.log_image(
+                    key, buffer.getvalue(), step=step, caption=caption
+                )
+            return _store_image(self.run, key, buffer.getvalue(), step, caption)
         except Exception as exc:
             print(f"[mlcp] image log failed: {exc}")
             return None
@@ -143,27 +121,52 @@ class MLCPTracker:
             self.run = None
 
 
-def _safe_key(key: str) -> str:
-    return _UNSAFE.sub("_", key).strip("_")[:120] or "image"
+# MLCP's image table (mlcp.store, image API). Clients without ``Run.log_image``
+# (the pinned git release) write the same rows and files the MCP server reads.
+_IMAGES_SCHEMA = """
+CREATE TABLE IF NOT EXISTS images (
+    id TEXT PRIMARY KEY,
+    run_id TEXT NOT NULL,
+    key TEXT NOT NULL,
+    step INTEGER NOT NULL,
+    ts REAL NOT NULL,
+    caption TEXT NOT NULL DEFAULT '',
+    mime_type TEXT NOT NULL,
+    extension TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_images_run ON images(run_id, ts DESC);
+"""
 
 
-def _read_index(path: Path) -> dict:
-    if not path.exists():
-        return {}
+def _store_image(run: Any, key: str, data: bytes, step: int, caption: str) -> str:
+    """Save a JPEG next to the run's MLCP database and index it, as mlcp.images does."""
+    db = run._store.path
+    image_id = uuid.uuid4().hex
+    folder = db.parent / "images"
+    folder.mkdir(parents=True, exist_ok=True)
+    path = folder / f"{image_id}.jpg"
+    with path.open("xb") as handle:
+        handle.write(data)
     try:
-        return json.loads(path.read_text())
-    except (OSError, json.JSONDecodeError):
-        return {}
+        conn = sqlite3.connect(str(db), timeout=10.0)
+        try:
+            with conn:
+                conn.executescript(_IMAGES_SCHEMA)
+                conn.execute(
+                    "INSERT INTO images (id, run_id, key, step, ts, caption, mime_type, extension) "
+                    "VALUES (?,?,?,?,?,?,?,?)",
+                    (image_id, run.id, key, step, time.time(), caption, "image/jpeg", "jpg"),
+                )
+        finally:
+            conn.close()
+    except Exception:
+        path.unlink(missing_ok=True)
+        raise
+    return image_id
 
 
-def _write_index(path: Path, index: dict) -> None:
-    temporary = path.with_suffix(".json.tmp")
-    temporary.write_text(json.dumps(index))
-    temporary.replace(path)
-
-
-def _write_jpeg(image: Any, path: Path, max_side: int) -> None:
-    """Write one RGB JPEG. Tensors stay batched until a single host transfer."""
+def _write_jpeg(image: Any, path: Any, max_side: int) -> None:
+    """Write one RGB JPEG to a path or file object. Tensors stay batched until a single host transfer."""
     if isinstance(image, Image.Image):
         rgb = image.convert("RGB")
         longest = max(rgb.size)

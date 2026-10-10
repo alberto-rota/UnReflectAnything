@@ -13,6 +13,7 @@ import torchvision.transforms as transforms
 import wandb
 
 from metrics import mse_metric, psnr_metric, ssim_metric, luminance_suppression_ratio
+from utilities.texture_losses import texture_ratio
 
 
 def composite_specular_diffuse(
@@ -147,6 +148,32 @@ def compute_eval_metrics(
                     out["GradL1/diffuse_region"] = float(
                         _masked_gradient_l1(pdiff, gt, region).item()
                     )
+            # CORE metrics: pixels the inpainted fill owns (unmix weight > 0.5).
+            # Texture/core_ratio is the fill's high-frequency energy over the
+            # clean target's (1 = matching texture, 0 = flat blob); the
+            # _clipped variant keeps only cores whose input is fully white.
+            if "inpaint_weight" in pred_decomposition:
+                weight = pred_decomposition["inpaint_weight"].detach().float()
+                if weight.shape[-2:] != pdiff.shape[-2:]:
+                    weight = F.interpolate(weight, size=pdiff.shape[-2:], mode="bilinear")
+                core = (weight > 0.5).float()
+                if eval_mask is not None:
+                    core = core * eval_mask.detach().float()
+                if core.sum() > 0:
+                    out["PSNR/diffuse_core"] = float(
+                        psnr_metric(pdiff, gt, mask=core, reduction="mean").item()
+                    )
+                ratio = texture_ratio(pdiff, gt[:, :3], core)
+                if ratio is not None:
+                    out["Texture/core_ratio"] = ratio
+                if "rgb_highlighted" in gt_decomposition:
+                    white = (
+                        gt_decomposition["rgb_highlighted"].detach().amin(1, keepdim=True)
+                        > 0.96
+                    ).float()
+                    ratio = texture_ratio(pdiff, gt[:, :3], core * white)
+                    if ratio is not None:
+                        out["Texture/core_ratio_clipped"] = ratio
             if pixel_inpaint_mask is not None:
                 if "rgb_highlighted" in gt_decomposition:
                     # Fraction of luminance removed inside the mask (input -> diffuse).

@@ -1,0 +1,31 @@
+# Inference with the round-5 weights (feasible-mountain-19), in the composite
+# setting that evaluated best. The checkpoint's own config.json has
+# SMOOTH_FEATHER and COVER_LOST on, which as trained cost -0.75 dB.
+#
+#   .venv/bin/python inference.py --weights DATA/results/feasible-mountain-19/models/full_model_weights.pt \
+#     --model-config config/infer_r5.yaml --input <dir> --output <dir>
+#
+# Evaluated (scripts/eval_weights.py, 2026-10-09/10), Hypersim real pairs:
+#   region PSNR 24.22 dB (r4: 23.96, do nothing: 21.56); guided radiance
+#   adds +0.05 dB (better on 82% of images). Synthetic val: = r4.
+# INPAINT_MASK_THRESHOLD: 0.2 is the evaluated default. 0.3 cuts falsely
+# repaired pixels on Hypersim to a third (lamps, bright paint) but misses
+# true highlight pixels (in-hole -2.3 dB); region PSNR is unchanged. Prefer
+# 0.3 on real photos where a wrong repair is worse than a kept highlight.
+BASE_CONFIG: train_v2_r5.yaml
+
+parameters:
+  MODEL:
+    value:
+      UNMIX:
+        SMOOTH_FEATHER: False
+        COVER_LOST: False
+        PATCH_FEATHER: 8
+        GUIDED_RADIANCE:
+          ENABLED: True
+          RADIUS: 16
+          EPS: 1.0e-4
+  INPAINT_MASK_THRESHOLD:
+    value: 0.2
+  INIT_WEIGHTS:
+    value: null
