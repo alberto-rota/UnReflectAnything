@@ -144,6 +144,7 @@ class UnReflectLoss(nn.Module):
         weight_texture_gram: float = 0.0,  # Gram (texture statistics) vs the clean core
         weight_texture_continuation: float = 0.0,  # Gram of core vs its visible ring
         texture_cfg: Optional[dict] = None,  # TextureLoss kwargs
+        weight_context_copy: float = 0.0,  # L1 of the attention copy head vs the clean core
         dataset_hole_margin: float = 0.05,
         dataset_hole_ring: int = 17,
         # JEPA latent student: token loss on clean-teacher tokens OUTSIDE the
@@ -203,6 +204,7 @@ class UnReflectLoss(nn.Module):
         self.weight_texture_perceptual = float(weight_texture_perceptual or 0.0)
         self.weight_texture_gram = float(weight_texture_gram or 0.0)
         self.weight_texture_continuation = float(weight_texture_continuation or 0.0)
+        self.weight_context_copy = float(weight_context_copy or 0.0)
         self.texture = None
         if (
             self.weight_texture_perceptual
@@ -639,6 +641,7 @@ class UnReflectLoss(nn.Module):
         total = total + self.weight_texture_perceptual * losses["TexturePerceptual"]
         total = total + self.weight_texture_gram * losses["TextureGram"]
         total = total + self.weight_texture_continuation * losses["TextureContinuation"]
+        total = total + self.weight_context_copy * losses["ContextCopy"]
 
         losses["total"] = total
         return losses
@@ -679,6 +682,7 @@ class UnReflectLoss(nn.Module):
             "TexturePerceptual",
             "TextureGram",
             "TextureContinuation",
+            "ContextCopy",
         ):
             losses[key] = zero
         valid = pixel_supervision_mask.float()
@@ -729,6 +733,14 @@ class UnReflectLoss(nn.Module):
                     valid,
                 )
             )
+        if "context_copy" in prediction and "diffuse" in ground_truth:
+            # The attention's copy, decoded straight to RGB, against the clean
+            # core: trains which visible positions it retrieves from.
+            copied = prediction["context_copy_mask"] * valid
+            if copied.sum() > 0:
+                losses["ContextCopy"] = self.masked_l1_loss(
+                    prediction["context_copy"], ground_truth["diffuse"][:, :3], copied
+                )
         if "dataset_hole" in ground_truth and "diffuse" in prediction:
             hole = ground_truth["dataset_hole"].float()
             losses["DatasetHoleFrac"] = hole.mean().detach()

@@ -1,0 +1,48 @@
+# Round 7: make the contextual attention learn to copy.
+#
+# Found (2026-10-10, lemon-yogurt-20 = r6, scripts/eval_weights.py vs r5 best setting):
+#   Hypersim in-hole +0.57 dB (85% of images), region +0.05 (n.s.); synthetic
+#   in-hole +0.27, region -0.06 (n.s.). Texture in clipped cores: synthetic
+#   0.33 -> 0.51 of the clean image's high-pass energy (textured half), Hypersim
+#   unchanged (~0.5); zero-shot LaMa 0.75 / 0.59. Core_zoom panels: generic
+#   high-frequency noise in the core (Gram/perceptual pushing the refiner's
+#   convs), floors still smeared - no texture copied from the surroundings.
+#   Cause: PIXEL_REFINER.CONTEXT_ATTENTION never trained. After 3600 steps its
+#   to_q/to_k/to_v weights still had their initialization statistics; to_out
+#   (zero-initialised) reached norm 0.38. Queries and keys get gradient only
+#   through to_out, so the retrieval stayed random (a mean of the context).
+#   -> CONTEXT_ATTENTION.COPY_HEAD: the attended values are also decoded
+#      straight to a 4x4 px RGB patch per hole position; WEIGHT_CONTEXT_COPY
+#      grades that image against the clean core (L1). Queries/keys/values get
+#      gradient from step 0, independent of to_out: retrieval is trained
+#      directly (DeepFill v2-style contextual attention supervision).
+#   -> CONTEXT_ATTENTION.LR 1e-3 (10x the refiner) for the block.
+# Warm start: lemon-yogurt-20 (r6) best EMA; the copy head (to_rgb) is new.
+# Everything else as r6 (texture losses, legacy feather + PATCH_FEATHER 8,
+# guided radiance, 3 x 2400 samples, Hypersim weight 4).
+#
+# Launch (shared GB10, 40 GB GPU cap):
+#   URA_UNIT=ura-train-r7 setsid nohup scripts/launch_capped.sh tmp/v2_r7/train.log \
+#     config/train_v2_r7.yaml > /dev/null 2>&1 < /dev/null &
+BASE_CONFIG: train_v2_r6.yaml
+
+parameters:
+  NOTES:
+    value: "v2 r7: contextual attention trained to copy (RGB copy head + L1 vs clean core, 10x LR on the block); r6 recipe otherwise; warm start lemon-yogurt-20"
+  INIT_WEIGHTS:
+    value: "$RESULTS_DIR/lemon-yogurt-20/models/full_model_weights.pt"
+
+  MODEL:
+    value:
+      PIXEL_REFINER:
+        CONTEXT_ATTENTION:
+          ENABLED: True
+          HEADS: 4
+          HEAD_DIM: 32
+          POS_FREQS: 8
+          MAX_KEYS: 16384
+          COPY_HEAD: True
+          LR: 1.0e-3
+
+  WEIGHT_CONTEXT_COPY:
+    value: 0.5

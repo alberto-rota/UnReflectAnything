@@ -250,6 +250,10 @@ def optimizers(model, config):
     pixel_refiner_cfg = config.MODEL.get("PIXEL_REFINER", {})
     pixel_refiner_enabled = bool(pixel_refiner_cfg.get("ENABLED", False))
     pixel_refiner_lr = pixel_refiner_cfg.get("LR", None)
+    # Optional own LR for the contextual attention (new, zero-initialised output).
+    context_attention_lr = (pixel_refiner_cfg.get("CONTEXT_ATTENTION", {}) or {}).get(
+        "LR", None
+    )
     student_cfg = config.MODEL.get("LATENT_STUDENT", {}) or {}
     student_enabled = bool(student_cfg.get("ENABLED", False))
     student_lr = student_cfg.get("LR", None)
@@ -293,6 +297,7 @@ def optimizers(model, config):
     encoder_params = []
     token_params = []
     pixel_refiner_params = []
+    context_attention_params = []
     student_params = []
     decoder_param_groups = {}  # decoder_name -> list of params
 
@@ -303,6 +308,11 @@ def optimizers(model, config):
             encoder_params.append(p)
         elif name.startswith("token_inpaint."):
             token_params.append(p)
+        elif (
+            name.startswith("pixel_refiner.context_attention.")
+            and context_attention_lr is not None
+        ):
+            context_attention_params.append(p)
         elif name.startswith("pixel_refiner."):
             pixel_refiner_params.append(p)
         elif name.startswith("latent_student."):
@@ -378,6 +388,20 @@ def optimizers(model, config):
                 }
             )
             param_group_components.append("Pixel Refiner")
+
+    if len(context_attention_params) > 0:
+        if not pixel_refiner_enabled or float(context_attention_lr) == 0.0:
+            for p in context_attention_params:
+                p.requires_grad = False
+        else:
+            param_groups.append(
+                {
+                    "params": context_attention_params,
+                    "lr": float(context_attention_lr),
+                    "weight_decay": weight_decay,
+                }
+            )
+            param_group_components.append("Context Attention")
 
     if len(student_params) > 0:
         if not student_enabled or float(student_lr) == 0.0:

@@ -96,6 +96,8 @@ def _context_attention_cfg(cfg) -> Optional[dict]:
         "head_dim": int(cfg.get("HEAD_DIM", 32)),
         "pos_freqs": int(cfg.get("POS_FREQS", 8)),
         "max_keys": int(cfg.get("MAX_KEYS", 16384)),
+        # RGB decoded from the copied values, graded by WEIGHT_CONTEXT_COPY.
+        "copy_head": bool(cfg.get("COPY_HEAD", False)),
     }
 
 

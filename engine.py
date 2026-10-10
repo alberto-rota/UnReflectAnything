@@ -342,6 +342,9 @@ class Engine:
                 "min_core": int(texture_cfg.get("MIN_CORE", 64)),
                 "max_side": int(texture_cfg.get("MAX_SIDE", 512)),
             },
+            weight_context_copy=float(
+                self.config.get("WEIGHT_CONTEXT_COPY", 0.0) or 0.0
+            ),
         ).to(self.device)
 
         # ---- v2 optimisation features -------------------------------------

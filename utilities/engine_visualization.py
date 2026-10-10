@@ -53,9 +53,11 @@ def core_zoom_panel(
     The comparison panel shows each 896 px image at 448 px, where a flat fill
     and a textured one look alike. This crop (input | output | GT | inpaint
     weight, each ``tile`` px) shows the core at native or higher resolution.
+    With a context-attention copy head, a fifth tile shows its copy image.
 
     Returns:
-        [3, tile, 4 * tile] in [0, 1], or None without an inpainted core.
+        [3, tile, 4 * tile] (5 * tile with a copy) in [0, 1], or None without
+        an inpainted core.
     """
     weight = pred_decomposition.get("inpaint_weight")
     source = gt_decomposition.get("rgb_highlighted")
@@ -92,7 +94,11 @@ def core_zoom_panel(
             x = x.expand(3, -1, -1)
         return F.interpolate(x[None], size=(tile, tile), mode="nearest")[0].clamp(0, 1)
 
-    return torch.cat([crop(source), crop(output), crop(target), crop(w[None])], dim=-1)
+    tiles = [crop(source), crop(output), crop(target), crop(w[None])]
+    copy = pred_decomposition.get("context_copy")
+    if isinstance(copy, torch.Tensor):
+        tiles.append(crop(copy * pred_decomposition["context_copy_mask"]))
+    return torch.cat(tiles, dim=-1)
 
 
 def prepare_decomposition_dicts_for_logging(
@@ -305,7 +311,7 @@ def create_visualization_images(
                 visualization_dict,
                 "images/Core_zoom",
                 zoom,
-                "Largest inpainted core: input | output | GT | inpaint weight",
+                "Largest inpainted core: input | output | GT | inpaint weight (| attention copy)",
                 batch_idx,
                 phase,
                 test_idx,

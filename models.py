@@ -798,6 +798,12 @@ class ContextCopyAttention(nn.Module):
     rim inwards. Fourier codes of the position enter queries and keys, so the
     attention can learn to prefer nearby context. The output projection starts
     at zero: a warm-started refiner is unchanged until it learns to copy.
+
+    That zero start also starves queries and keys of gradient (it flows to
+    them only through the output projection). With ``copy_rgb_scale`` > 0 a
+    copy head decodes the attended values straight to a ``scale x scale``
+    RGB patch per hole position (``forward(..., return_copy=True)``); a loss
+    on that image trains the retrieval itself.
     """
 
     def __init__(
@@ -807,6 +813,7 @@ class ContextCopyAttention(nn.Module):
         head_dim: int = 32,
         pos_freqs: int = 8,
         max_keys: int = 16384,
+        copy_rgb_scale: int = 0,
     ):
         super().__init__()
         self.heads = int(heads)
@@ -822,6 +829,10 @@ class ContextCopyAttention(nn.Module):
         self.to_out = nn.Linear(inner, channels)
         nn.init.zeros_(self.to_out.weight)
         nn.init.zeros_(self.to_out.bias)
+        self.copy_rgb_scale = int(copy_rgb_scale)
+        self.to_rgb = None
+        if self.copy_rgb_scale > 0:
+            self.to_rgb = nn.Linear(inner, 3 * self.copy_rgb_scale**2)
 
     def _positions(self, h: int, w: int, like: torch.Tensor) -> torch.Tensor:
         """[h*w, 4*pos_freqs] sin/cos codes of (y, x) in [0, 1]."""
@@ -833,20 +844,31 @@ class ContextCopyAttention(nn.Module):
         codes = torch.cat([angles.sin(), angles.cos()], dim=-1).reshape(h * w, -1)
         return codes.to(like.dtype)
 
-    def forward(self, features: torch.Tensor, hole: torch.Tensor) -> torch.Tensor:
+    def forward(
+        self, features: torch.Tensor, hole: torch.Tensor, return_copy: bool = False
+    ):
         """
         Args:
             features: [B, C, h, w].
             hole: [B, 1, h, w] in [0, 1]; > 0.5 queries, < 0.05 keys.
+            return_copy: also return the copy head's image (needs ``copy_rgb_scale``).
 
         Returns:
-            [B, C, h, w] features with copied context added inside the hole.
+            [B, C, h, w] features with copied context added inside the hole;
+            with ``return_copy``, also ``(rgb, mask)``: [B, 3, s*h, s*w] RGB
+            decoded from the copied values and [B, 1, s*h, s*w] marking the
+            hole positions it was decoded at (0 elsewhere).
         """
         b, c, h, w = features.shape
         tokens = self.norm(features).flatten(2).transpose(1, 2)  # [B, N, C]
         pos = self._positions(h, w, tokens)  # [N, P]
         flat_hole = hole.flatten(1)  # [B, N]
         update = tokens.new_zeros(b, h * w, c)
+        copy_head = return_copy and self.to_rgb is not None
+        if copy_head:
+            s = self.copy_rgb_scale
+            copy_rgb = features.new_zeros(b, h * w, 3 * s * s, dtype=torch.float32)
+            copy_mask = features.new_zeros(b, h * w, dtype=torch.float32)
         for i in range(b):
             queries = torch.nonzero(flat_hole[i] > 0.5).squeeze(1)
             keys = torch.nonzero(flat_hole[i] < 0.05).squeeze(1)
@@ -867,8 +889,18 @@ class ContextCopyAttention(nn.Module):
             copied = F.scaled_dot_product_attention(q, k, v)
             copied = copied.transpose(1, 2).reshape(-1, self.heads * self.head_dim)
             update[i, queries] = self.to_out(copied).to(update.dtype)
+            if copy_head:
+                copy_rgb[i, queries] = torch.sigmoid(self.to_rgb(copied).float())
+                copy_mask[i, queries] = 1.0
         update = update.transpose(1, 2).reshape(b, c, h, w)
-        return features + update.to(features.dtype)
+        out = features + update.to(features.dtype)
+        if not return_copy:
+            return out
+        if not copy_head:
+            return out, None
+        rgb = F.pixel_shuffle(copy_rgb.transpose(1, 2).reshape(b, -1, h, w), s)
+        mask = F.interpolate(copy_mask.view(b, 1, h, w), scale_factor=s, mode="nearest")
+        return out, (rgb, mask)
 
 
 class MaskMultiScaleRefiner(nn.Module):
@@ -884,8 +916,11 @@ class MaskMultiScaleRefiner(nn.Module):
         # Optional copy of visible texture into the hole at 1/4 resolution.
         self.context_attention = None
         if context_attention:
+            attention_cfg = dict(context_attention)
+            # The context runs at 1/4 resolution: a copy head decodes 4x4 px.
+            copy_head = bool(attention_cfg.pop("copy_head", False))
             self.context_attention = ContextCopyAttention(
-                channels * 4, **context_attention
+                channels * 4, copy_rgb_scale=4 if copy_head else 0, **attention_cfg
             )
         self.stem = nn.Sequential(nn.Conv2d(7, channels, 3, padding=1), nn.GELU())
         self.down1 = nn.Sequential(
@@ -922,17 +957,32 @@ class MaskMultiScaleRefiner(nn.Module):
         nn.init.zeros_(self.head.bias)
 
     def forward(
-        self, source_rgb: torch.Tensor, coarse_diffuse: torch.Tensor, mask: torch.Tensor
-    ) -> torch.Tensor:
+        self,
+        source_rgb: torch.Tensor,
+        coarse_diffuse: torch.Tensor,
+        mask: torch.Tensor,
+        return_aux: bool = False,
+    ):
+        """Residual [B, 3, H, W] for ``coarse_diffuse`` inside ``mask``.
+
+        With ``return_aux`` returns ``(residual, aux)``; ``aux`` holds the
+        context-attention copy head's ``context_copy`` image and
+        ``context_copy_mask`` at the input size (empty without a copy head).
+        """
         visible_rgb = source_rgb * (1.0 - mask)
         fine = self.stem(torch.cat([visible_rgb, coarse_diffuse, mask], dim=1))
         mid = self.down1(fine)
         context = self.down2(mid)
         for block in self.context:
             context = context + block(context)
+        aux = {}
         if self.context_attention is not None:
             hole = F.interpolate(mask, size=context.shape[-2:], mode="area")
-            context = self.context_attention(context, hole)
+            context, copy = self.context_attention(context, hole, return_copy=True)
+            if copy is not None:
+                height, width = source_rgb.shape[-2:]
+                aux["context_copy"] = copy[0][..., :height, :width]
+                aux["context_copy_mask"] = copy[1][..., :height, :width]
         context = F.interpolate(
             context, size=mid.shape[-2:], mode="bilinear", align_corners=False
         )
@@ -941,7 +991,8 @@ class MaskMultiScaleRefiner(nn.Module):
             mid, size=fine.shape[-2:], mode="bilinear", align_corners=False
         )
         fine = self.up0(torch.cat([mid, fine], dim=1))
-        return torch.tanh(self.head(fine)) * self.residual_scale
+        residual = torch.tanh(self.head(fine)) * self.residual_scale
+        return (residual, aux) if return_aux else residual
 
 
 # Deprecated - Now always works with a Token Inpainter
@@ -1784,7 +1835,13 @@ class UnReflect_Model_TokenInpainter(UnReflect_Model):
             "inpaint_weight": weight,
         }
         if self.pixel_refiner is not None:
-            residual = self.pixel_refiner(unmixed, inpainted, weight)
+            if isinstance(self.pixel_refiner, MaskMultiScaleRefiner):
+                residual, aux = self.pixel_refiner(
+                    unmixed, inpainted, weight, return_aux=True
+                )
+                result.update(aux)
+            else:
+                residual = self.pixel_refiner(unmixed, inpainted, weight)
             inpainted = (inpainted + residual).clamp(0, 1)
             result["refinement_residual"] = residual
         result["diffuse"] = weight * inpainted + (1.0 - weight) * unmixed

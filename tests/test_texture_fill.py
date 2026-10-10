@@ -153,3 +153,72 @@ def test_texture_loss_downsamples_large_crops():
     out = loss(flat, weight, target)
     assert all(torch.isfinite(v) for v in out.values())
     assert out["TextureGram"] > loss(target, weight, target)["TextureGram"]
+
+
+def test_copy_head_trains_queries_and_keys_through_a_zero_output():
+    torch.manual_seed(0)
+    block = ContextCopyAttention(16, heads=2, head_dim=8, copy_rgb_scale=4)
+    feats = torch.randn(1, 16, 8, 8)
+    hole = torch.zeros(1, 1, 8, 8)
+    hole[..., 2:5, 2:5] = 1.0
+    out, (rgb, mask) = block(feats, hole, return_copy=True)
+    assert torch.equal(out, feats)  # zero output projection: features untouched
+    assert rgb.shape == (1, 3, 32, 32) and mask.shape == (1, 1, 32, 32)
+    assert mask[..., 8:20, 8:20].eq(1).all() and mask.sum() == 144
+    assert (rgb * (1 - mask)).abs().sum() == 0
+    (rgb * mask).mean().backward()
+    for layer in (block.to_q, block.to_k, block.to_v, block.to_rgb):
+        assert layer.weight.grad.abs().sum() > 0
+    assert block(feats, hole) is not None  # plain call still returns features only
+
+
+def test_refiner_returns_the_copy_at_input_size():
+    torch.manual_seed(0)
+    refiner = MaskMultiScaleRefiner(
+        channels=8, depth=1, context_attention={"heads": 2, "head_dim": 8, "copy_head": True}
+    )
+    src, coarse = torch.rand(1, 3, 30, 30), torch.rand(1, 3, 30, 30)
+    mask = _core(30, 30, 8, 24, 8, 24)
+    residual, aux = refiner(src, coarse, mask, return_aux=True)
+    assert residual.shape == (1, 3, 30, 30)
+    assert aux["context_copy"].shape == (1, 3, 30, 30)
+    assert aux["context_copy_mask"].shape == (1, 1, 30, 30)
+    assert aux["context_copy_mask"].sum() > 0
+    assert torch.equal(refiner(src, coarse, mask), residual)
+
+
+def test_context_attention_lr_gets_its_own_param_group():
+    from dotmap import DotMap
+
+    from utilities.engine_initializers import optimizers
+
+    model = torch.nn.Module()
+    model.pixel_refiner = MaskMultiScaleRefiner(
+        channels=8, depth=1, context_attention={"heads": 2, "head_dim": 8, "copy_head": True}
+    )
+
+    def config(attention_lr):
+        return DotMap(
+            {
+                "OPTIMIZER_BOOTSTRAP_NAME": "AdamW",
+                "WEIGHT_DECAY": 0.0,
+                "MODEL": {
+                    "RGB_ENCODER": {"RGB_ENCODER_LR": 0.0},
+                    "TOKEN_INPAINTER": {"TOKEN_INPAINTER_LR": 0.0},
+                    "PIXEL_REFINER": {
+                        "ENABLED": True,
+                        "LR": 1e-4,
+                        "CONTEXT_ATTENTION": {"ENABLED": True, "LR": attention_lr},
+                    },
+                    "DECODERS": {},
+                },
+            }
+        )
+
+    groups = optimizers(model, config(1e-3))["optimizer"].param_groups
+    assert [g["lr"] for g in groups] == [1e-4, 1e-3]
+    attention = set(map(id, model.pixel_refiner.context_attention.parameters()))
+    assert {id(p) for p in groups[1]["params"]} == attention
+    assert not attention & {id(p) for p in groups[0]["params"]}
+    groups = optimizers(model, config(None))["optimizer"].param_groups
+    assert len(groups) == 1  # no LR: the attention trains with the refiner
