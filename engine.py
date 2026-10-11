@@ -346,6 +346,30 @@ class Engine:
                 self.config.get("WEIGHT_CONTEXT_COPY", 0.0) or 0.0
             ),
         ).to(self.device)
+        # Adversarial fine-tuning of UNMIX.CORE_GENERATOR (utilities/core_gan.py).
+        # REPLACE_LOSS: the generator is graded by these terms only (the rest of
+        # the network frozen), so no pixel loss pulls the core back to a blur.
+        self.core_gan = None
+        core_gan_cfg = self.config.get("CORE_GAN", {}) or {}
+        if core_gan_cfg.get("ENABLED", False):
+            if getattr(self._unwrap_model(), "core_generator", None) is None:
+                raise ValueError("CORE_GAN needs MODEL.UNMIX.CORE_GENERATOR")
+            from utilities.core_gan import CoreGAN
+
+            self.core_gan = CoreGAN(
+                weight_adv=float(core_gan_cfg.get("WEIGHT_ADV", 0.1)),
+                weight_fm=float(core_gan_cfg.get("WEIGHT_FM", 1.0)),
+                weight_perceptual=float(core_gan_cfg.get("WEIGHT_PERCEPTUAL", 1.0)),
+                weight_gram=float(core_gan_cfg.get("WEIGHT_GRAM", 0.5)),
+                weight_lowfreq=float(core_gan_cfg.get("WEIGHT_LOWFREQ", 1.0)),
+                lowfreq_pool=int(core_gan_cfg.get("LOWFREQ_POOL", 8)),
+                r1=float(core_gan_cfg.get("R1", 0.001)),
+                lr=float(core_gan_cfg.get("D_LR", 1e-4)),
+            ).to(self.device)
+            self.core_gan_replace_loss = bool(core_gan_cfg.get("REPLACE_LOSS", True))
+            # The discriminator starts from scratch: let it learn the
+            # pretrained generator's fills before its gradient reaches it.
+            self.core_gan_d_warmup = int(core_gan_cfg.get("D_WARMUP_STEPS", 0) or 0)
 
         # ---- v2 optimisation features -------------------------------------
         # bf16 autocast around the model forward (loss stays fp32). v1 built a
@@ -1426,15 +1450,45 @@ class Engine:
                 )
 
                 ### COMPUTE LOSS FUNCTION
-                losses = self.loss(
-                    prediction=pred_decomposition,
-                    ground_truth=gt_decomposition,
-                    pixel_supervision_mask=pixel_supervision_mask,
-                    pixel_inpaint_mask=pixel_inpaint_mask,
-                    patch_supervision_mask=patch_supervision_mask,
-                    patch_inpaint_mask=patch_inpaint_mask,
-                )
+                if (
+                    is_training
+                    and self.core_gan is not None
+                    and self.core_gan_replace_loss
+                ):
+                    # Only the core generator trains, graded by CORE_GAN below.
+                    losses = {"total": torch.zeros((), device=self.device)}
+                else:
+                    losses = self.loss(
+                        prediction=pred_decomposition,
+                        ground_truth=gt_decomposition,
+                        pixel_supervision_mask=pixel_supervision_mask,
+                        pixel_inpaint_mask=pixel_inpaint_mask,
+                        patch_supervision_mask=patch_supervision_mask,
+                        patch_inpaint_mask=patch_inpaint_mask,
+                    )
                 loss_value = losses["total"]
+                core_crops = None
+                if self.core_gan is not None and is_training:
+                    core_crops = self.core_gan.batch(
+                        pred_decomposition, gt_decomposition, pixel_supervision_mask
+                    )
+                    d_warmup = self._log_step < self.core_gan_d_warmup
+                    if core_crops is not None:
+                        core_losses = self.core_gan.generator_losses(core_crops)
+                        losses.update(core_losses)
+                        if d_warmup:
+                            loss_value = core_losses["CoreTotal"] * 0.0
+                        elif self.core_gan_replace_loss:
+                            loss_value = core_losses["CoreTotal"]
+                        else:
+                            loss_value = loss_value + core_losses["CoreTotal"]
+                    elif self.core_gan_replace_loss:
+                        # No core in this batch: nothing to grade, a zero step.
+                        loss_value = sum(
+                            p.sum() * 0.0
+                            for p in self._unwrap_model().core_generator.parameters()
+                            if p.requires_grad
+                        )
 
                 # Compositing the reconstructed image - for visualization purposes
                 if "diffuse" in pred_decomposition:
@@ -1492,6 +1546,11 @@ class Engine:
                         )
                         continue
 
+                core_d_stats = {}
+                if core_crops is not None:
+                    core_d_stats = self.core_gan.discriminator_step(core_crops)
+                    core_d_stats["CoreCrops"] = float(len(core_crops["fake"]))
+
                 # Track metrics
                 epoch_losses.append(loss_value.item())
                 self.step[f"{phase}_batch"] += 1
@@ -1545,6 +1604,7 @@ class Engine:
                     ],
                     f"Step/{'idx' if phase == 'Test' else 'epoch'}": self.step["epoch"],
                 }
+                metrics.update(core_d_stats)
                 if phase == "Test" and test_idx is not None:
                     metrics["Step/test_idx"] = test_idx
                     metrics["Index"] = float(test_idx)

@@ -15,7 +15,10 @@ whose other outputs (highlight mask etc.) are logged.
 --lama PATH replaces the white-core fill of an unmix model with a frozen
 LaMa inpainter (TorchScript big-lama.pt): LaMa fills every pixel with inpaint
 weight > --lama-threshold of the model's unmixed image, then the model's own
-weight blends it in. --save-images DIR writes input | model fill | output |
+weight blends it in. --lama-grow G (px) grows that hole and the blend weight
+by G so LaMa also replaces the unmixing's fringe. --lama-core T instead hands
+LaMa only the core (inpaint weight >= T), with the model's output as context.
+--save-images DIR writes input | model fill | output |
 GT | inpaint weight strips every --save-every batches.
 """
 
@@ -35,6 +38,8 @@ def main():
     parser.add_argument("--identity", action="store_true")
     parser.add_argument("--lama")
     parser.add_argument("--lama-threshold", type=float, default=0.01)
+    parser.add_argument("--lama-grow", type=int, default=0)
+    parser.add_argument("--lama-core", type=float, default=0.0)
     parser.add_argument("--save-images")
     parser.add_argument("--save-every", type=int, default=20)
     args = parser.parse_args()
@@ -89,7 +94,18 @@ def main():
                 with torch.autocast(device_type="cuda", enabled=False):
                     weight = out["inpaint_weight"].float()
                     unmixed = out["diffuse_unmixed"].float()
+                    if args.lama_core > 0:
+                        # LaMa only where the inpaint weight says nothing is left
+                        # (>= --lama-core); the model's own output is its context.
+                        unmixed = out["diffuse"].float()
+                        weight = (weight >= args.lama_core).float()
                     hole = (weight > args.lama_threshold).float()
+                    if args.lama_grow > 0:
+                        # Hand LaMa the unmixing's fringe around the hole too.
+                        g = args.lama_grow
+                        hole = torch.nn.functional.max_pool2d(hole, 2 * g + 1, stride=1, padding=g)
+                        ramp = torch.nn.functional.avg_pool2d(hole, g + 1 - g % 2, stride=1, padding=g // 2)
+                        weight = torch.maximum(weight, ramp)
                     fill = lama(unmixed.clamp(0, 1), hole).clamp(0, 1)
                     out["diffuse_model_fill"] = out["diffuse"]
                     out["diffuse"] = weight * fill + (1 - weight) * unmixed

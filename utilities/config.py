@@ -7,6 +7,7 @@ from torch.utils.data import ConcatDataset
 
 from utilities.model import DataParallelWrapper
 import ast
+import os
 import importlib
 import time
 from logger import get_logger
@@ -98,6 +99,34 @@ def _context_attention_cfg(cfg) -> Optional[dict]:
         "max_keys": int(cfg.get("MAX_KEYS", 16384)),
         # RGB decoded from the copied values, graded by WEIGHT_CONTEXT_COPY.
         "copy_head": bool(cfg.get("COPY_HEAD", False)),
+        # Copy from each hole position's TOP_K best matches only (0: all).
+        "top_k": int(cfg.get("TOP_K", 0) or 0),
+    }
+
+
+def _repo_path(path: Optional[str]) -> Optional[str]:
+    """Env vars expanded; a relative path is taken from the repository root."""
+    if not path:
+        return None
+    path = os.path.expandvars(str(path))
+    if not os.path.isabs(path):
+        path = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), path)
+    return path
+
+
+def _core_generator_cfg(cfg) -> Optional[dict]:
+    """UNMIX.CORE_GENERATOR -> CoreGenerator kwargs, or None (off)."""
+    if not cfg or not cfg.get("ENABLED", False):
+        return None
+    return {
+        # big-lama TorchScript release the generator starts from.
+        "weights": _repo_path(cfg.get("WEIGHTS", None)),
+        # Core = inpaint weight >= THRESHOLD, grown by GROW px for the hole.
+        "threshold": float(cfg.get("THRESHOLD", 0.95)),
+        "grow": int(cfg.get("GROW", 4)),
+        # Training window (px) around a core; 0 = whole image.
+        "crop": int(cfg.get("CROP", 384)),
+        "min_core": int(cfg.get("MIN_CORE", 64)),
     }
 
 
@@ -383,6 +412,7 @@ def create_model_from_config(
             "guided_radiance": _guided_radiance_cfg(
                 unmix_config.get("GUIDED_RADIANCE")
             ),
+            "core_generator": _core_generator_cfg(unmix_config.get("CORE_GENERATOR")),
         }
         # JEPA latent student (LoRA context encoder). Default off.
         from latent_student import latent_student_cfg_from_config

@@ -222,3 +222,23 @@ def test_context_attention_lr_gets_its_own_param_group():
     assert not attention & {id(p) for p in groups[0]["params"]}
     groups = optimizers(model, config(None))["optimizer"].param_groups
     assert len(groups) == 1  # no LR: the attention trains with the refiner
+
+
+def test_top_k_copy_matches_full_attention_and_commits_at_one():
+    torch.manual_seed(0)
+    block = ContextCopyAttention(16, heads=2, head_dim=8, copy_rgb_scale=2)
+    torch.nn.init.normal_(block.to_out.weight)
+    feats = torch.randn(1, 16, 8, 8)
+    hole = torch.zeros(1, 1, 8, 8)
+    hole[..., 2:5, 2:5] = 1.0
+    soft, (soft_rgb, _) = block(feats, hole, return_copy=True)
+    block.top_k = 64 - 9  # every visible key: same as the full softmax
+    full, (full_rgb, _) = block(feats, hole, return_copy=True)
+    assert torch.allclose(soft, full, atol=1e-5) and torch.allclose(soft_rgb, full_rgb, atol=1e-5)
+    # top-1: each head copies exactly one visible value.
+    q = torch.randn(1, 2, 5, 8)
+    k, v = torch.randn(1, 2, 7, 8), torch.randn(1, 2, 7, 8)
+    block.top_k = 1
+    out = block._top_k_attention(q, k, v, chunk=2)
+    best = (q @ k.transpose(-1, -2)).argmax(-1)  # [1, 2, 5]
+    assert torch.allclose(out, torch.gather(v, 2, best[..., None].expand(-1, -1, -1, 8)))

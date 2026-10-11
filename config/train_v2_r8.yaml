@@ -1,0 +1,98 @@
+# Round 8: a generative fill for the fully clipped core.
+#
+# Found (2026-10-11, desert-aardvark-21 = r7, scripts/eval_weights.py):
+#   r7 is the best PSNR so far, but a pure-white core is still a smooth blob of
+#   the wrong material (tan "carpet" on a wood floor). Inference-only probes on
+#   r7 (Hypersim, 243 clipped cores):
+#   - CONTEXT_ATTENTION top-k copy: no effect (<= 0.02 dB). Dropping the
+#     attention update altogether costs 0.02 dB: the refiner does not use it
+#     (1/4-res features, bilinearly upsampled, carry no texture).
+#   - Raw 4x4 patches picked by r7's retrieval: core -2.0 dB vs r7; an oracle
+#     pick among the same visible patches: +14 dB, texture 0.82 of GT. The
+#     texture is in the context; the learned retrieval cannot find it.
+#   - Zero-shot big-lama on the core only (inpaint weight >= 0.95, grown 4 px,
+#     r7's composite as context; eval_weights --lama-core 0.95 --lama-grow 4):
+#     synthetic region -0.46 dB, LPIPS 0.108 vs 0.102, texture in clipped
+#     cores 0.51 -> 0.67 (textured half 0.42 -> 0.59). Wood grain and facade
+#     windows continue, but r7's magenta fringe and leftover glow in the
+#     context are copied into the fill. Hypersim: region -0.32 dB, LPIPS
+#     0.203 vs 0.193; most Hypersim "cores" are windows, skylights and white
+#     curtains that are white in the clean render too, where any fill loses.
+#     LaMa on the whole repair region (weight > 0.01) costs -1.4 dB
+#     (synthetic): it discards what the subtraction recovers.
+#   -> UNMIX.CORE_GENERATOR: big-lama's FFC generator (core_generator.py,
+#      loads the released big-lama.pt) fills the core of r7's composite.
+#   -> CORE_GAN: fine-tuned adversarially on our cores (LaMa recipe: no pixel
+#      loss in the hole; PatchGAN + R1, feature matching, VGG perceptual and
+#      Gram). CoreLowFreq (L1 of 8x pooled fill vs clean) anchors colour and
+#      brightness so the fringe tint and glow are not continued, and keeps
+#      a window white. The discriminator trains alone for D_WARMUP_STEPS.
+# Smoke (40 steps, batch 4): stable, peak 27 GB reserved, ~9.5 s/step
+# (~1.6 h/epoch + validation; 6 epochs ~11 h).
+#   Everything else frozen (all LRs 0): r7's unmixing, which we are happy
+#   with, is unchanged outside the core by construction.
+# Warm start: desert-aardvark-21 (r7) EMA weights + big-lama.
+# Validation loss is r7's loss and does not grade the fill: compare the
+# per-epoch checkpoints with scripts/eval_weights.py (LPIPS, texture, PSNR).
+#
+# Launch (shared GB10, 40 GB GPU cap):
+#   URA_UNIT=ura-train-r8 setsid nohup scripts/launch_capped.sh tmp/v2_r8/train.log \
+#     config/train_v2_r8.yaml > /dev/null 2>&1 < /dev/null &
+BASE_CONFIG: train_v2_r7.yaml
+
+parameters:
+  NOTES:
+    value: "v2 r8: generative core fill (big-lama FFC generator, adversarial fine-tune on clipped cores); r7 frozen; warm start desert-aardvark-21"
+  INIT_WEIGHTS:
+    value: "$RESULTS_DIR/desert-aardvark-21/models/full_model_weights.pt"
+
+  MODEL:
+    value:
+      RGB_ENCODER:
+        RGB_ENCODER_LR: 0.0
+      TOKEN_INPAINTER:
+        TOKEN_INPAINTER_LR: 0.0
+      PIXEL_REFINER:
+        LR: 0.0
+        CONTEXT_ATTENTION:
+          LR: 0.0
+      DECODERS:
+        diffuse:
+          DECODER_LR: 0.0
+        highlight:
+          DECODER_LR: 0.0
+        radiance:
+          DECODER_LR: 0.0
+      UNMIX:
+        CORE_GENERATOR:
+          ENABLED: True
+          WEIGHTS: DATA/models/lama/big-lama.pt
+          THRESHOLD: 0.95
+          GROW: 4
+          CROP: 384
+          MIN_CORE: 64
+          LR: 5.0e-5
+
+  CORE_GAN:
+    value:
+      ENABLED: True
+      REPLACE_LOSS: True
+      WEIGHT_ADV: 0.3
+      WEIGHT_FM: 100.0
+      WEIGHT_PERCEPTUAL: 1.0
+      WEIGHT_GRAM: 0.5
+      WEIGHT_LOWFREQ: 1.0
+      LOWFREQ_POOL: 8
+      R1: 0.001
+      D_LR: 1.0e-4
+      D_WARMUP_STEPS: 300
+
+  # Only the generator trains: a larger batch fits, no accumulation needed.
+  BATCH_SIZE:
+    value: 4
+  GRADIENT_ACCUMULATION_STEPS:
+    value: 1
+  EPOCHS:
+    value: 6
+  WEIGHT_CONTEXT_COPY:
+    value: 0.0

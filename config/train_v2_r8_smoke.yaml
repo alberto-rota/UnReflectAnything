@@ -1,0 +1,32 @@
+# GPU smoke for round 8: 8 training batches, 4 val + 2 test batches.
+BASE_CONFIG: train_v2_r8.yaml
+
+parameters:
+  NOTES:
+    value: "smoke: v2 r8"
+  FEW_IMAGES_ALL_DATASETS:
+    value: True
+  DATASET_SAMPLING:
+    value:
+      SAMPLES_PER_EPOCH: 32
+  EPOCHS:
+    value: 1
+  MAX_VALIDATION_BATCHES:
+    value: 4
+  MAX_TEST_BATCHES:
+    value: 2
+  LOG_INTERVAL:
+    value: 1
+  IMAGE_LOG_INTERVAL:
+    value: 4
+  VAL_IMAGE_LOG_INTERVAL:
+    value: 2
+  MEMORY_MONITORING:
+    value: True
+  NO_WANDB:
+    value: True
+  MLCP_ENABLED:
+    value: False
+  CORE_GAN:
+    value:
+      D_WARMUP_STEPS: 2

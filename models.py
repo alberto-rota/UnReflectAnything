@@ -804,6 +804,10 @@ class ContextCopyAttention(nn.Module):
     copy head decodes the attended values straight to a ``scale x scale``
     RGB patch per hole position (``forward(..., return_copy=True)``); a loss
     on that image trains the retrieval itself.
+
+    ``top_k`` > 0 makes each hole position copy from only its ``top_k``
+    best-matching visible positions (softmax over those, per head) instead
+    of blending all of them: a committed copy rather than an average.
     """
 
     def __init__(
@@ -814,9 +818,11 @@ class ContextCopyAttention(nn.Module):
         pos_freqs: int = 8,
         max_keys: int = 16384,
         copy_rgb_scale: int = 0,
+        top_k: int = 0,
     ):
         super().__init__()
         self.heads = int(heads)
+        self.top_k = int(top_k)
         self.head_dim = int(head_dim)
         self.pos_freqs = int(pos_freqs)
         self.max_keys = int(max_keys)
@@ -843,6 +849,19 @@ class ContextCopyAttention(nn.Module):
         angles = grid[:, :, None] * freqs  # [h*w, 2, F]
         codes = torch.cat([angles.sin(), angles.cos()], dim=-1).reshape(h * w, -1)
         return codes.to(like.dtype)
+
+    def _top_k_attention(self, q, k, v, chunk: int = 1024):
+        """Attention over each query's ``top_k`` best keys only. [1, H, n, d] in/out."""
+        kk = min(self.top_k, k.shape[-2])
+        scale = q.shape[-1] ** -0.5
+        heads = torch.arange(q.shape[1], device=q.device)[:, None, None]
+        out = []
+        for start in range(0, q.shape[-2], chunk):
+            logits = (q[0, :, start : start + chunk] @ k[0].transpose(-1, -2)) * scale
+            best, idx = logits.float().topk(kk, dim=-1)  # [H, n, kk]
+            weights = best.softmax(-1).to(v.dtype)
+            out.append((weights.unsqueeze(-1) * v[0][heads, idx]).sum(-2))
+        return torch.cat(out, dim=-2).unsqueeze(0)
 
     def forward(
         self, features: torch.Tensor, hole: torch.Tensor, return_copy: bool = False
@@ -886,7 +905,10 @@ class ContextCopyAttention(nn.Module):
                 t.reshape(1, -1, self.heads, self.head_dim).transpose(1, 2)
                 for t in (q, k, v)
             )  # [1, heads, n, d]
-            copied = F.scaled_dot_product_attention(q, k, v)
+            if self.top_k > 0:
+                copied = self._top_k_attention(q, k, v)
+            else:
+                copied = F.scaled_dot_product_attention(q, k, v)
             copied = copied.transpose(1, 2).reshape(-1, self.heads * self.head_dim)
             update[i, queries] = self.to_out(copied).to(update.dtype)
             if copy_head:
@@ -1546,6 +1568,13 @@ class UnReflect_Model_TokenInpainter(UnReflect_Model):
         self.unmix_cfg = dict(unmix_cfg or {})
         if self.unmix_cfg.get("enabled", False) and "radiance" not in self.decoders:
             raise ValueError("UNMIX requires a 'radiance' decoder in MODEL.DECODERS")
+        # Generative fill of the fully lost core (core_generator.py).
+        self.core_generator = None
+        core_cfg = self.unmix_cfg.get("core_generator")
+        if core_cfg:
+            from core_generator import CoreGenerator
+
+            self.core_generator = CoreGenerator(**core_cfg)
         self.detach_inpainted_tokens_for_decoder = bool(
             detach_inpainted_tokens_for_decoder
         )
@@ -1845,6 +1874,10 @@ class UnReflect_Model_TokenInpainter(UnReflect_Model):
             inpainted = (inpainted + residual).clamp(0, 1)
             result["refinement_residual"] = residual
         result["diffuse"] = weight * inpainted + (1.0 - weight) * unmixed
+        core_generator = getattr(self, "core_generator", None)
+        if core_generator is not None:
+            result["diffuse_pre_core"] = result["diffuse"]
+            result.update(core_generator(result["diffuse"], weight))
         return result
 
     def _unmix_lost(self, x, radiance):

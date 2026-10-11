@@ -257,6 +257,9 @@ def optimizers(model, config):
     student_cfg = config.MODEL.get("LATENT_STUDENT", {}) or {}
     student_enabled = bool(student_cfg.get("ENABLED", False))
     student_lr = student_cfg.get("LR", None)
+    # Generative core fill (UNMIX.CORE_GENERATOR); no LR = frozen.
+    core_cfg = (config.MODEL.get("UNMIX", {}) or {}).get("CORE_GENERATOR", {}) or {}
+    core_lr = float(core_cfg.get("LR", 0.0) or 0.0)
 
     # Get decoder-specific learning rates from config
     decoder_lrs = {}
@@ -299,6 +302,7 @@ def optimizers(model, config):
     pixel_refiner_params = []
     context_attention_params = []
     student_params = []
+    core_params = []
     decoder_param_groups = {}  # decoder_name -> list of params
 
     for name, p in effective_model.named_parameters():
@@ -317,6 +321,8 @@ def optimizers(model, config):
             pixel_refiner_params.append(p)
         elif name.startswith("latent_student."):
             student_params.append(p)
+        elif name.startswith("core_generator."):
+            core_params.append(p)
         elif name.startswith("decoders."):
             # Extract decoder name from parameter name (format: "decoders.{decoder_name}.{rest}")
             parts = name.split(".")
@@ -416,6 +422,16 @@ def optimizers(model, config):
                 }
             )
             param_group_components.append("Latent Student")
+
+    if len(core_params) > 0:
+        if core_lr == 0.0:
+            for p in core_params:
+                p.requires_grad = False
+        else:
+            param_groups.append(
+                {"params": core_params, "lr": core_lr, "weight_decay": weight_decay}
+            )
+            param_group_components.append("Core Generator")
 
     # Add decoder groups with their specific learning rates
     for decoder_name, decoder_params in decoder_param_groups.items():
