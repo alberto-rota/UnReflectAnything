@@ -509,6 +509,19 @@ def optimizers(model, config):
     }
 
 
+def _batches_per_epoch(config, training_dl):
+    """Optimizer steps (LRscheduler.step calls) in one epoch: batches of the
+    balanced sampler's SAMPLES_PER_EPOCH when set (training_dl spans the whole
+    concatenated set), divided by GRADIENT_ACCUMULATION_STEPS."""
+    sampling = config.get("DATASET_SAMPLING", None) or {}
+    samples = sampling.get("SAMPLES_PER_EPOCH") if hasattr(sampling, "get") else None
+    if str(sampling.get("MODE", "concat") if hasattr(sampling, "get") else "").lower() == "balanced" and samples:
+        batches = int(samples) // int(config.get("BATCH_SIZE", 1))
+    else:
+        batches = len(training_dl)
+    return max(1, batches // max(1, int(config.get("GRADIENT_ACCUMULATION_STEPS", 1) or 1)))
+
+
 def schedulers(optimizer, config, training_dl):
     """Initialize learning rate schedulers"""
     scheduler_config = config.get("LR_SCHEDULER")
@@ -529,14 +542,17 @@ def schedulers(optimizer, config, training_dl):
         stepwise_scheduler = scheduler_config.get("STEPWISE")
         LRscheduler = torch.optim.lr_scheduler.StepLR(
             optimizer,
-            step_size=config["EPOCHS"]
-            * len(training_dl)
-            // stepwise_scheduler["N_STEPS"],
+            step_size=max(
+                1,
+                config["EPOCHS"]
+                * _batches_per_epoch(config, training_dl)
+                // stepwise_scheduler["N_STEPS"],
+            ),
             gamma=stepwise_scheduler["GAMMA"],
         )
     if scheduler_config.get("COSINE"):
         cosine_scheduler = scheduler_config.get("COSINE")
-        batches_per_epoch = len(training_dl)  # int: number of batches per epoch
+        batches_per_epoch = _batches_per_epoch(config, training_dl)
         n_epochs = config.get("EPOCHS")  # int: number of epochs
         n_periods = cosine_scheduler.get(
             "N_PERIODS", 0.5
@@ -575,7 +591,7 @@ def transforms(height, width):
     }
 
 
-def wandb(config, model=None, notes="", no_wandb=False, resume_wandb_run_id=None):
+def wandb(config, model=None, notes="", no_wandb=False, resume_wandb_run_id=None, resume_step=None):
     """
     Initialize Weights & Biases tracking.
 
@@ -593,6 +609,7 @@ def wandb(config, model=None, notes="", no_wandb=False, resume_wandb_run_id=None
 
     run_id = None
     resume_run = None
+    last_step = None
 
     # Check for resume wandb run ID first (from resume functionality)
     if resume_wandb_run_id:
@@ -608,6 +625,7 @@ def wandb(config, model=None, notes="", no_wandb=False, resume_wandb_run_id=None
             if existing_run:
                 logger.info(f"Found existing wandb run to resume: {run_id}")
                 resume_run = True
+                last_step = getattr(existing_run, "lastHistoryStep", None)
             else:
                 logger.warning(f"Wandb run {run_id} not found, will create new run")
                 resume_run = None
@@ -643,16 +661,37 @@ def wandb(config, model=None, notes="", no_wandb=False, resume_wandb_run_id=None
 
     # Initialize WandB
     stderr_capture = io.StringIO()
+    common = dict(
+        entity=config.get("WANDB_ENTITY", "unreflect-anything"),
+        project=config.get("WANDB_PROJECT", "UnReflectAnything"),
+        config=config,
+        notes=notes,
+        settings=weightsandbiases.Settings(code_dir="."),
+    )
+    wandb_instance = None
     with contextlib.redirect_stderr(stderr_capture):
-        wandb_instance = weightsandbiases.init(
-            entity=config.get("WANDB_ENTITY", "unreflect-anything"),
-            project=config.get("WANDB_PROJECT", "UnReflectAnything"),
-            config=config,
-            notes=notes,
-            resume=("must" if resume_run is not None else "allow"),
-            id=run_id,
-            settings=weightsandbiases.Settings(code_dir="."),
-        )
+        # Resume from an older checkpoint: rewind the run to the checkpoint's
+        # step so the replayed steps replace the abandoned ones.
+        if (
+            resume_run is not None
+            and resume_step is not None
+            and last_step is not None
+            and int(resume_step) <= int(last_step)
+        ):
+            try:
+                wandb_instance = weightsandbiases.init(
+                    **common, resume_from=f"{run_id}?_step={int(resume_step)}"
+                )
+                logger.info(f"Rewound wandb run {run_id} to step {int(resume_step)} (was {last_step})")
+            except Exception as e:
+                logger.warning(f"wandb rewind failed ({e}); resuming without rewind")
+                wandb_instance = None
+        if wandb_instance is None:
+            wandb_instance = weightsandbiases.init(
+                **common,
+                resume=("must" if resume_run is not None else "allow"),
+                id=run_id,
+            )
 
     # Extract run links from stderr
     captured_stderr = stderr_capture.getvalue()

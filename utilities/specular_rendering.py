@@ -90,6 +90,7 @@ def render_specular(
     spec_weight=None,
     specular_color=None,
     max_normal_variance=0.25,
+    irradiance=None,
 ):
     """Return linear specular radiance and summed Stokes, without peak normalization.
 
@@ -103,6 +104,9 @@ def render_specular(
     masks surfaces that cannot be glossy; specular_color [B,3,H,W] tints
     metallic reflections. max_normal_variance caps the specular-antialiasing
     widening; at creases the default 0.25 turns lobe tails into bright lines.
+    irradiance [B,1,H,W] (optional) replaces the point-source irradiance
+    N.L * intensity / distance^2: radiance = BRDF * irradiance, with the
+    irradiance read from the photograph (surgical coat model).
     """
     b, _, h, w = points.shape
     valid = (
@@ -181,14 +185,11 @@ def render_specular(
         smith_v = nl * (nv.square() * (1 - filtered) + filtered).sqrt()
         visibility = 0.5 / (smith_l + smith_v).clamp_min(1e-6)
         fresnel = f0 + (1 - f0) * (1 - vh).pow(5)
-        energy = (
-            distribution
-            * visibility
-            * fresnel
-            * nl
-            * power
-            / (distance2 + radius.square())
-        )
+        if irradiance is None:
+            incident = nl * power / (distance2 + radius.square())
+        else:
+            incident = irradiance * (nl > 0)
+        energy = distribution * visibility * fresnel * incident
         energy = energy * valid * (nv > 0) * weight.view(b, 1, 1, 1)
         if spec_weight is not None:
             energy = energy * spec_weight

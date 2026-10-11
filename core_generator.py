@@ -263,6 +263,9 @@ class CoreGenerator(nn.Module):
             training, ``core_crops``: [(row, y0, x0, size)] windows it ran on.
         """
         hole, ramp = self.masks(weight.detach())
+        # A post-process with its own (adversarial) losses: nothing flows back
+        # into the unmixing that produced the context.
+        context = context.detach()
         b, _, h, w = context.shape
         if not self.training or self.crop <= 0 or self.crop >= min(h, w):
             has_core = hole.flatten(1).sum(1) >= self.min_core

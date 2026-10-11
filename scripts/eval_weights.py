@@ -36,6 +36,8 @@ def main():
     parser.add_argument("--weights", required=True)
     parser.add_argument("--out", required=True)
     parser.add_argument("--identity", action="store_true")
+    # Score a training checkpoint's EMA weights (ema_state_dict.shadow over model_state_dict).
+    parser.add_argument("--ema", action="store_true")
     parser.add_argument("--lama")
     parser.add_argument("--lama-threshold", type=float, default=0.01)
     parser.add_argument("--lama-grow", type=int, default=0)
@@ -70,7 +72,10 @@ def main():
     device = "cuda"
     model = create_model_from_config(config, device)
     state = torch.load(args.weights, map_location="cpu", mmap=True, weights_only=False)
-    load_warm_start(model, state.get("model_state_dict", state))
+    weights = state.get("model_state_dict", state)
+    if args.ema:
+        weights = {**weights, **state["ema_state_dict"]["shadow"]}
+    load_warm_start(model, weights)
     if args.identity:
         forward = model.forward
 

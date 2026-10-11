@@ -101,6 +101,11 @@ class DomainBalancedSampler(Sampler[int]):
     def set_epoch(self, epoch: int) -> None:
         self.epoch = int(epoch)
 
+    def skip_next(self, n: int) -> None:
+        """Drop the first n indices of the next iteration (mid-epoch resume:
+        the epoch's order is fixed by seed + epoch, so the rest is unchanged)."""
+        self._skip = int(n)
+
     def __iter__(self) -> Iterator[int]:
         g = torch.Generator()
         g.manual_seed(self.seed + self.epoch)
@@ -111,7 +116,18 @@ class DomainBalancedSampler(Sampler[int]):
             generator=g,
         )
         shard = idx[self.rank : self.num_samples * self.num_replicas : self.num_replicas]
-        return iter(shard.tolist())
+        skip, self._skip = getattr(self, "_skip", 0), 0
+        if getattr(self, "emit_seeds", False):
+            # (index, seed) pairs for SeededSampleDataset: each sample's
+            # augmentation draw depends only on (seed, epoch, position), not on
+            # which worker serves it, so a mid-epoch resume replays it exactly.
+            base = (self.seed * 1_000_003 + self.epoch) * 10_000_019
+            return iter(
+                (int(i), (base + pos * self.num_replicas + self.rank) % (2**63))
+                for pos, i in enumerate(shard.tolist())
+                if pos >= skip
+            )
+        return iter(shard[skip:].tolist())
 
     def __len__(self) -> int:
         return self.num_samples
@@ -145,3 +161,26 @@ def build_training_sampler(
         num_replicas=num_replicas,
         rank=rank,
     )
+
+
+class SeededSampleDataset(torch.utils.data.Dataset):
+    """Dataset view indexed by (index, seed): seeds python / numpy / torch
+    RNGs (of the loading worker) before each sample, so its random
+    augmentation is a function of the seed alone."""
+
+    def __init__(self, dataset):
+        self.dataset = dataset
+
+    def __len__(self):
+        return len(self.dataset)
+
+    def __getitem__(self, key):
+        import random
+
+        import numpy as np
+
+        index, seed = key
+        random.seed(seed)
+        np.random.seed(seed % (2**32))
+        torch.manual_seed(seed)
+        return self.dataset[index]

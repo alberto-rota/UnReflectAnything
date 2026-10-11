@@ -1846,6 +1846,7 @@ class HighlightRender(nn.Module):
         opts = mh.material_options(options)
         # Endoscopic rows: headlight at the scope tip, wet-tissue materials.
         surgical = opts.get("DOMAIN") == "surgical"
+        coat = surgical and opts.get("TISSUE_MODEL", "shading") == "coat"
         b, _, h, w = rgb.shape
         device = rgb.device
         scale_px = h / 448.0
@@ -1980,7 +1981,17 @@ class HighlightRender(nn.Module):
                 mh.log_uniform(opts["BUMP_STRENGTH"], b, device) * bump_on
             ).view(b, 1, 1, 1)
             n_shade = mh.bump_normals(n, rgb, bump_amount, scale_px)
-            if surgical:
+            if coat:
+                # Tissue (SurgAware's scene model): smoothed geometry plus a
+                # micro-relief bump from the frame's fine texture; the wet coat
+                # breaks into the sparkle of real wet tissue along it.
+                n_geo = F.normalize(mh._blur(n, float(opts["COAT_GEOMETRY_SMOOTHING"]) * scale_px), dim=1, eps=1e-6)
+                relief = sh.relief_slope(rgb, maps["fov"], float(opts["RELIEF_SIGMA"]) * scale_px)
+                amplitude = (mh.uniform(opts["RELIEF_AMPLITUDE"], b, device) * scale_px).view(b, 1, 1, 1)
+                n_tissue = sh.tilt_normals(n_geo, relief, amplitude)
+                n_shade = F.normalize(n_tissue + maps["metallic"] * (n_shade - n_tissue), dim=1, eps=1e-6)
+                shape_confidence = torch.ones_like(spec_weight)
+            elif surgical:
                 # Tissue: shape from the image's shading under the scope light,
                 # a little smoothed geometry, optional texture glints.
                 # Instruments keep the geometric (+ bump) normals.
@@ -2081,6 +2092,13 @@ class HighlightRender(nn.Module):
                 active = has_highlight.float()
                 if i > 0:
                     active = active * extra[:, i - 1].float()
+                if coat:
+                    # No exposure calibration: the frame's irradiance sets the
+                    # brightness in the final render.
+                    lights.append((pos, active, color, angular * distance, (axis, tube_len)))
+                    if first is None:
+                        first = (pos, target, color)
+                    continue
                 # Calibrate this light's power on a coarse render: its peak and
                 # its visible footprint are smooth statistics.
                 entry_tail = (angular * distance, (axis, tube_len))
@@ -2114,25 +2132,59 @@ class HighlightRender(nn.Module):
                     first = (pos, target, color)
             # One full-resolution render for all lights. Source radii differ per
             # light, so each light carries its own radius.
-            if surgical:
+            if coat:
+                # Clear coat over the tissue's own rough lobe, both lit by the
+                # irradiance read from the frame (radiance = BRDF * E). Steel
+                # keeps its own roughness and F0 in the sharp lobe.
+                metal = maps["metallic"]
+                irradiance = sh.scope_irradiance(
+                    rgb, maps["fov"], float(opts["IRRADIANCE_SIGMA"]) * scale_px,
+                    mh.uniform(opts["REFERENCE_ALBEDO"], b, device),
+                ) * mh.log_uniform(opts["COAT_EXPOSURE"], b, device).view(b, 1, 1, 1)
+                contrast = mh.uniform(opts["WETNESS_CONTRAST"], b, device).view(b, 1, 1, 1)
+                wetness = 1 + contrast * (2 * sh.smooth_field(b, h, w, float(opts["WETNESS_CELL"]) * scale_px, device) - 1)
+                coat_w = (mh.uniform(opts["COAT_WEIGHT"], b, device).view(b, 1, 1, 1) * wetness).clamp(0, 1)
+                r_coat = mh.uniform(opts["COAT_ROUGHNESS"], b, device).view(b, 1, 1, 1)
+                lobes = [
+                    (r_coat + metal * (maps["roughness"] - r_coat), float(opts["COAT_F0"]) + metal * (maps["f0"] - float(opts["COAT_F0"])), coat_w + metal * (1 - coat_w)),
+                    (mh.uniform(opts["BASE_ROUGHNESS"], b, device).view(b, 1, 1, 1).expand_as(coat_w), float(opts["BASE_F0"]), 1 - metal),
+                ]
+                radiance = stokes = 0
+                for r_lobe, f0_lobe, w_lobe in lobes:
+                    rad_l, stokes_l, light_dir, view = kernel(
+                        points,
+                        n_shade,
+                        depth,
+                        intrinsic.float(),
+                        lights,
+                        **dict(shading, f0=f0_lobe),
+                        roughness=r_lobe,
+                        spec_weight=spec_weight * w_lobe,
+                        specular_color=tint,
+                        irradiance=irradiance,
+                    )
+                    radiance, stokes = radiance + rad_l, stokes + stokes_l
+            elif surgical:
                 # Highlights are as bright as the scope light reaching the tissue,
                 # and only where the shading carries shape. Final render only:
                 # the exposure calibration normalizes to the peak.
                 confidence = shape_confidence + maps["metallic"] * (1 - shape_confidence)
                 spec_weight = spec_weight * maps["lit"] * confidence
-            radiance, stokes, light_dir, view = kernel(
-                points,
-                n_shade,
-                depth,
-                intrinsic.float(),
-                lights,
-                roughness=maps["roughness"],
-                spec_weight=spec_weight,
-                specular_color=tint,
-                **shading,
-            )
-            if surgical:
+            if not coat:
+                radiance, stokes, light_dir, view = kernel(
+                    points,
+                    n_shade,
+                    depth,
+                    intrinsic.float(),
+                    lights,
+                    roughness=maps["roughness"],
+                    spec_weight=spec_weight,
+                    specular_color=tint,
+                    **shading,
+                )
+            if surgical and not coat:
                 radiance, stokes = sh.concentrate(radiance, stokes, level, concentration)
+            if surgical:
                 # Blurred like the rest of the frame (optics, demosaicing, upscaling).
                 blur = mh.log_uniform(opts["OPTICS_BLUR"], b, device) * scale_px
                 radiance, stokes = sh.optics_blur(radiance, blur), sh.optics_blur(stokes, blur)

@@ -111,6 +111,20 @@ def run_pipeline(mode: str = "train", config: Optional[Dict[str, Any]] = None) -
         type=str,
         help="Resume training from an existing run. Provide the run name or run ID.",
     )
+    parser.add_argument(
+        "--resume-from",
+        type=str,
+        default=None,
+        help="With --resume-run: which checkpoint. 'latest' (default: the most "
+        "advanced readable one), 'last' (models/last.pt), 'epoch:N' (end of "
+        "epoch N), or a path.",
+    )
+    parser.add_argument(
+        "--resume-allow-config-change",
+        action="store_true",
+        help="With --resume-run: accept a config that differs from the "
+        "checkpoint's beyond bookkeeping keys (EPOCHS, NOTES, ...).",
+    )
     group = parser.add_mutually_exclusive_group()
     group.add_argument(
         "--ddp",
@@ -273,12 +287,10 @@ def run_pipeline(mode: str = "train", config: Optional[Dict[str, Any]] = None) -
                 model = create_model_from_config(config, DEVICE)
                 model = wrap_model_for_parallelization(model, config)
 
-                # Discover existing run directories and latest checkpoint without
+                # Discover the run directory and pick the checkpoint without
                 # creating a new WandB run or new run directory.
-                from utilities.run_resume import (
-                    get_resume_info,
-                    load_checkpoint_for_resume,
-                )
+                from utilities import train_state
+                from utilities.run_resume import get_resume_info
 
                 resume_info = get_resume_info(
                     args.resume_run,
@@ -289,15 +301,33 @@ def run_pipeline(mode: str = "train", config: Optional[Dict[str, Any]] = None) -
                         f"No existing run matched resume identifier: {args.resume_run}"
                     )
                     return
-
-                checkpoint_data = load_checkpoint_for_resume(
-                    resume_info["latest_checkpoint"], DEVICE
-                )
-                if checkpoint_data is None:
-                    logger.error(
-                        f"Failed to load checkpoint for resume run: {args.resume_run}"
+                try:
+                    checkpoint_path, checkpoint_data = train_state.select_checkpoint(
+                        resume_info["models_dir"],
+                        getattr(args, "resume_from", None),
+                        log=logger.warning,
                     )
+                except FileNotFoundError as e:
+                    logger.error(str(e))
                     return
+                logger.info(
+                    f"Resume checkpoint: {checkpoint_path} (epoch index "
+                    f"{checkpoint_data['epoch']}, next batch {checkpoint_data.get('next_batch')})",
+                    context="RESUME",
+                )
+                # The same recipe, or the resumed run is not the same run.
+                diffs = train_state.config_differences(
+                    checkpoint_data.get("config") or {}, config
+                )
+                if diffs:
+                    for d in diffs[:40]:
+                        logger.warning(f"config differs from checkpoint: {d}", context="RESUME")
+                    if not getattr(args, "resume_allow_config_change", False):
+                        logger.error(
+                            f"{len(diffs)} config differences from the checkpoint "
+                            "(pass the run's own config, or --resume-allow-config-change)"
+                        )
+                        return
 
                 resume_wandb_run_id = checkpoint_data.get("wandb_run_id", None)
                 resume_mlcp_run_id = checkpoint_data.get("mlcp_run_id", None)
@@ -313,6 +343,11 @@ def run_pipeline(mode: str = "train", config: Optional[Dict[str, Any]] = None) -
                     notes=config.get("NOTES", ""),
                     resume_run_id=resume_wandb_run_id,
                     mlcp_resume_id=resume_mlcp_run_id,
+                    resume_wandb_step=(
+                        max(0, int(checkpoint_data["wandb_step"]) - 1)
+                        if checkpoint_data.get("wandb_step") is not None
+                        else None
+                    ),
                     will_resume=True,
                     resume_info=resume_info,
                     rank=ddp_rank,
@@ -320,7 +355,9 @@ def run_pipeline(mode: str = "train", config: Optional[Dict[str, Any]] = None) -
                 )
 
                 # Resume from the specified run (all ranks must succeed or all exit)
-                resume_ok = engine.resume_from_run(args.resume_run)
+                resume_ok = engine.resume_from_run(
+                    args.resume_run, checkpoint=(checkpoint_path, checkpoint_data)
+                )
                 if distribute == DISTRIBUTE_DDP:
                     success_int = 1 if resume_ok else 0
                     sync_tensor = torch.tensor(
@@ -331,6 +368,7 @@ def run_pipeline(mode: str = "train", config: Optional[Dict[str, Any]] = None) -
                 if not resume_ok:
                     logger.info("Failed to resume training. Exiting.", context="RESUME")
                     return
+                del checkpoint_data
 
                 # Train the model (will start from the correct epoch)
                 start_time = time.time()
@@ -338,9 +376,10 @@ def run_pipeline(mode: str = "train", config: Optional[Dict[str, Any]] = None) -
                 end_time = time.time()
                 logger.info(f"Training time: {end_time - start_time:.2f} seconds")
 
-                # Load best model and test
-                engine.reinstantiate_model_from_checkpoint()
-                engine.test()
+                # Load best model and test (not after a stop: resume continues)
+                if not getattr(engine, "interrupted", False):
+                    engine.reinstantiate_model_from_checkpoint()
+                    engine.test()
 
             else:
                 # Create datasets for training
@@ -393,9 +432,10 @@ def run_pipeline(mode: str = "train", config: Optional[Dict[str, Any]] = None) -
                 # Train the model
                 engine.trainloop()
 
-                # Load best model and test
-                engine.reinstantiate_model_from_checkpoint()
-                engine.test()
+                # Load best model and test (not after a stop: resume continues)
+                if not getattr(engine, "interrupted", False):
+                    engine.reinstantiate_model_from_checkpoint()
+                    engine.test()
 
         elif mode == "test":
             # Resolve run identifier from config for test resume

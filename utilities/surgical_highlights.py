@@ -110,6 +110,24 @@ SURGICAL_DEFAULT_OPTIONS = dict(
     FOV_DARK_LEVEL=0.06,  # luminance of the scope's black border
     FOV_FLAT_STD=0.004,  # local std of flat overlays (text boxes)
     MIN_GLOSSY_FRACTION=0.002,
+    # Tissue model: "shading" (shape from shading, above) or "coat" (after
+    # SurgAware's path-traced scenes: smoothed MoGe geometry, micro-relief bump
+    # from the frame's own fine texture, a wet clear coat over a rough base
+    # lobe, brightness from the frame's irradiance instead of a peak exposure).
+    TISSUE_MODEL="shading",
+    COAT_WEIGHT=(0.4, 0.6),  # clear-coat weight (SurgAware fit to CholecSeg8k highlight stats)
+    COAT_ROUGHNESS=(0.1, 0.16),  # kept >= 0.1: a sharper coat sparkles as grey grain
+    COAT_F0=0.04,
+    WETNESS_CONTRAST=(0.3, 0.6),  # coat weight x (1 +- contrast), smooth field
+    WETNESS_CELL=40.0,  # px at 448 (film thickness varies over ~1 cm)
+    BASE_ROUGHNESS=(0.4, 0.55),  # tissue's own dielectric lobe: a broad faint sheen
+    BASE_F0=0.016,
+    RELIEF_SIGMA=1.6,  # px at 448: high-pass of the log luminance that reads as relief
+    RELIEF_AMPLITUDE=(0.2, 0.6),  # height of the brightest relief, px at 448
+    COAT_GEOMETRY_SMOOTHING=4.0,  # px at 448: MoGe normals smoothed before the bump
+    IRRADIANCE_SIGMA=20.0,  # px at 448: neighbourhood of the irradiance reference
+    REFERENCE_ALBEDO=(0.45, 0.8),  # albedo of the brightest nearby tissue
+    COAT_EXPOSURE=(0.8, 2.5),  # exposure jitter (scope gain, film thickness)
 )
 
 
@@ -462,3 +480,49 @@ def headlight_positions(b: int, offset_range, device) -> torch.Tensor:
     r = lo + (hi - lo) * torch.rand(b, device=device)
     phi = 2 * torch.pi * torch.rand(b, device=device)
     return torch.stack((r * phi.cos(), r * phi.sin(), torch.zeros_like(r)), 1)
+
+
+def relief_slope(rgb: torch.Tensor, fov: torch.Tensor, sigma_px: float) -> torch.Tensor:
+    """[B,2,H,W] gradient of a micro-relief height in [-1, 1] (per pixel).
+
+    SurgAware's albedo_height: the high-pass of the log luminance, fine bright
+    texture (fat lobules, vessels' walls, the film) reads as slightly raised.
+    Normalised by its 99th percentile in view; the frame's own clipped
+    highlights and the scope border carry no relief.
+    """
+    from utilities.material_highlights import _blur
+    from utilities.specular_rendering import srgb_to_linear
+
+    lum = (srgb_to_linear(rgb.float()) * rgb.new_tensor([0.2126, 0.7152, 0.0722]).view(1, 3, 1, 1)).sum(1, keepdim=True)
+    g = (lum + 1e-3).log()
+    hp = g - _blur(g, sigma_px)
+    keep = (fov > 0.5) & ~_clipped(rgb, 0.9)
+    inview = torch.where(keep, hp.abs(), torch.full_like(hp, float("nan"))).flatten(1)
+    q = torch.nanquantile(inview[:, :: max(1, inview.shape[1] // 200000)], 0.99, dim=1)
+    height = (hp / q.nan_to_num(1.0).clamp_min(1e-6).view(-1, 1, 1, 1)).clamp(-1, 1) * keep
+    return _grad(height)
+
+
+def scope_irradiance(rgb: torch.Tensor, fov: torch.Tensor, sigma_px: float, albedo: torch.Tensor) -> torch.Tensor:
+    """[B,1,H,W] irradiance from the scope light, read from the frame.
+
+    With the light at the lens, the brightest nearby tissue (a local power
+    mean of the linear luminance) is about albedo * E / pi: E = pi * ref / albedo.
+    The frame's own clipped highlights and the scope border are left out.
+    """
+    from utilities.material_highlights import wide_blur
+    from utilities.specular_rendering import srgb_to_linear
+
+    lum = (srgb_to_linear(rgb.float()) * rgb.new_tensor([0.2126, 0.7152, 0.0722]).view(1, 3, 1, 1)).sum(1, keepdim=True)
+    keep = ((fov > 0.5) & ~_clipped(rgb, 0.9)).float()
+    p = 4.0
+    ref = (wide_blur(lum.pow(p) * keep, sigma_px) / wide_blur(keep, sigma_px).clamp_min(1e-4)).clamp_min(0).pow(1 / p)
+    return torch.pi * ref / albedo.view(-1, 1, 1, 1)
+
+
+def smooth_field(b: int, h: int, w: int, cell: float, device) -> torch.Tensor:
+    """[B,1,H,W] smooth random field in [0, 1], features ~cell pixels."""
+    return F.interpolate(
+        torch.rand(b, 1, max(2, round(h / cell)), max(2, round(w / cell)), device=device),
+        size=(h, w), mode="bicubic", align_corners=False,
+    ).clamp(0, 1)

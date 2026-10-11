@@ -1,6 +1,9 @@
 import gc
 import os
 import shutil
+import re
+import signal
+import time
 import glob
 from contextlib import contextmanager, nullcontext
 from typing import Optional, Union
@@ -50,6 +53,7 @@ class Engine:
         no_wandb: bool = False,
         resume_run_id: str = None,
         mlcp_resume_id: str = None,
+        resume_wandb_step: Optional[int] = None,
         resume_info: Optional[dict] = None,
         will_resume: bool = False,
         rank: Optional[int] = None,
@@ -120,7 +124,15 @@ class Engine:
         init(initialize.transforms, self.height, self.width)
         # Wandb: initialized only on rank 0 when DDP (see utilities.engine_initializers.wandb)
         resume_wandb_run_id = resume_run_id
-        init(initialize.wandb, config, self.model, notes, no_wandb, resume_wandb_run_id)
+        init(
+            initialize.wandb,
+            config,
+            self.model,
+            notes,
+            no_wandb,
+            resume_wandb_run_id,
+            resume_wandb_step,
+        )
         init(initialize.tracking_metrics)
 
         # Skip directory setup during initialization if we're going to resume
@@ -398,6 +410,11 @@ class Engine:
                 f"EMA enabled (decay={_ema_decay}) over {len(self.ema)} trainable tensors",
                 context="EMA",
             )
+        # Resume bookkeeping (utilities/train_state.py; set by resume_from_run).
+        self._stop_signal = False
+        self.interrupted = False
+        self._last_checkpoint_time = time.time()
+        self._resume_batch, self._resume_epoch_losses = 0, []
         # Domain-balanced sampler (single-GPU / DP path; the DDP path builds it in
         # utilities.engine_initializers.dataloaders as `training_sampler`).
         self.balanced_sampler = None
@@ -539,7 +556,7 @@ class Engine:
         if self.mlcp.should_stop():
             self.logger.info("MLCP requested a graceful stop", context="MLCP")
             self.mlcp.message(
-                "Graceful stop requested; finishing current epoch", level="warning"
+                "Graceful stop requested; saving a resume point at this batch", level="warning"
             )
             return True
         return False
@@ -558,13 +575,33 @@ class Engine:
                 context="TRAINING",
             )
 
+        # SIGTERM / SIGINT: write a resume point at the next batch and stop.
+        self._stop_signal = False
+        self.interrupted = False
+        self._last_checkpoint_time = time.time()
+
+        def _request_stop(signum, frame):
+            self._stop_signal = True
+
+        for sig in (signal.SIGTERM, signal.SIGINT):
+            try:
+                signal.signal(sig, _request_stop)
+            except ValueError:  # not the main thread
+                pass
+
         for e in range(start_epoch, self.epochs):
             ### TRAINING + VALIDATION FOR EACH EPOCH
             self._mlcp_stop_requested = False
             self.train()  # Train the model for one epoch
             if self._mlcp_stop_requested:
+                # run_epoch already wrote models/last.pt at the stopping batch.
+                self.interrupted = True
                 if self._is_main_process():
-                    self.save_checkpoint(e)
+                    self.logger.info(
+                        "Stopped mid-epoch; resume with --resume-run "
+                        f"{self.runname} to continue from models/last.pt",
+                        context="TRAINING",
+                    )
                 break
             is_overfitting = self.validate()  # Train the model for one epoch
 
@@ -1042,8 +1079,12 @@ class Engine:
             NUM_WORKERS = int(math.floor(0.9 * len(list(cpu_affinity))))
             _sampler = None
             if phase == "Training" and self.balanced_sampler is not None:
+                from dataset.sampling import SeededSampleDataset
+
                 self.balanced_sampler.set_epoch(self.step["epoch"])
+                self.balanced_sampler.emit_seeds = True
                 _sampler = self.balanced_sampler
+                dataset = SeededSampleDataset(dataset)
             # Opt-in: evaluate a fixed, evenly strided subset of the concatenated
             # Validation/Test datasets instead of only their first N batches
             # (which, with an unshuffled ConcatDataset, come from one dataset).
@@ -1081,6 +1122,13 @@ class Engine:
                 if _sampler is None
                 else False,
                 sampler=_sampler,
+                # Worker seeds from (SEED, epoch), not the global RNG: a resumed
+                # run continues the same random stream as an uninterrupted one.
+                generator=torch.Generator().manual_seed(
+                    int(self.config.get("SEED", 0) or 0) * 1000 + int(self.step["epoch"])
+                )
+                if is_training
+                else None,
             )
 
         if len(dataloader) == 0:
@@ -1091,6 +1139,27 @@ class Engine:
 
         epoch_losses = []
         images_logged = False
+        # Mid-epoch resume: continue this epoch's sampler order at the saved
+        # batch, with the losses of the batches already done.
+        first_batch = 0
+        if is_training and getattr(self, "_resume_batch", 0):
+            first_batch = int(self._resume_batch)
+            epoch_losses = list(getattr(self, "_resume_epoch_losses", []) or [])
+            self._resume_batch, self._resume_epoch_losses = 0, []
+            if self.balanced_sampler is not None and not self._is_ddp:
+                self.balanced_sampler.skip_next(first_batch * self.batch_size)
+            else:
+                self.logger.warning(
+                    "Mid-epoch resume without the balanced sampler: the rest of the "
+                    "epoch is a fresh draw, not the original order",
+                    context="RESUME",
+                )
+            self.logger.info(
+                f"Resuming epoch {self.step['epoch'] + 1} at training batch {first_batch}/{len(dataloader)}",
+                context="RESUME",
+            )
+        if is_training:
+            self._epoch_losses = epoch_losses
 
         # Switch optimizer if needed (for training)
         if is_training:
@@ -1113,7 +1182,7 @@ class Engine:
         )
 
         with self.choose_if_grad(phase):
-            for batch_idx, sample in enumerate(dataloader):
+            for batch_idx, sample in enumerate(dataloader, start=first_batch):
                 if validation_limit and batch_idx >= validation_limit:
                     break
                 # Strategic memory cleanup at batch start
@@ -1392,6 +1461,11 @@ class Engine:
                     gt_decomposition["repair_region"] = repair_region
                 if dataset_hole is not None:
                     gt_decomposition["dataset_hole"] = dataset_hole
+                surgical_rows = (
+                    sample["surgical"].to(self.device).bool().view(-1)
+                    if "surgical" in sample
+                    else None
+                )
                 del sample  # Clean up. All necessary data is already on GPU.
 
                 # Log memory usage before forward pass if monitoring
@@ -1458,8 +1532,16 @@ class Engine:
                     # Only the core generator trains, graded by CORE_GAN below.
                     losses = {"total": torch.zeros((), device=self.device)}
                 else:
+                    # The unmixing's own losses grade its composite: the core
+                    # generator's fill is graded by CORE_GAN (no pixel loss).
+                    loss_prediction = pred_decomposition
+                    if "diffuse_pre_core" in pred_decomposition:
+                        loss_prediction = dict(
+                            pred_decomposition,
+                            diffuse=pred_decomposition["diffuse_pre_core"],
+                        )
                     losses = self.loss(
-                        prediction=pred_decomposition,
+                        prediction=loss_prediction,
                         ground_truth=gt_decomposition,
                         pixel_supervision_mask=pixel_supervision_mask,
                         pixel_inpaint_mask=pixel_inpaint_mask,
@@ -1477,7 +1559,7 @@ class Engine:
                         core_losses = self.core_gan.generator_losses(core_crops)
                         losses.update(core_losses)
                         if d_warmup:
-                            loss_value = core_losses["CoreTotal"] * 0.0
+                            loss_value = loss_value + core_losses["CoreTotal"] * 0.0
                         elif self.core_gan_replace_loss:
                             loss_value = core_losses["CoreTotal"]
                         else:
@@ -1647,6 +1729,37 @@ class Engine:
                     pixel_inpaint_mask,
                 )
                 metrics.update(eval_metrics)
+                # Endoscopic rows on their own (Surgical/*): the domain the
+                # everyday metrics would hide.
+                if (
+                    not is_training
+                    and surgical_rows is not None
+                    and bool(surgical_rows.any())
+                ):
+                    rows = surgical_rows
+
+                    def _rows(d):
+                        return {
+                            k: v[rows]
+                            for k, v in d.items()
+                            if isinstance(v, torch.Tensor)
+                            and v.dim() > 0
+                            and v.shape[0] == rows.shape[0]
+                        }
+
+                    surgical_metrics = engine_helpers.compute_eval_metrics(
+                        _rows(pred_decomposition),
+                        _rows(gt_decomposition),
+                        phase,
+                        pixel_supervision_mask[rows]
+                        if pixel_supervision_mask is not None
+                        else None,
+                        pixel_inpaint_mask[rows] if pixel_inpaint_mask is not None else None,
+                    )
+                    metrics.update({f"Surgical/{k}": v for k, v in surgical_metrics.items()})
+                    self._log_surgical_panels(
+                        phase, rows, model_input, gt_decomposition, pred_decomposition
+                    )
 
                 # Update the metrics dataframe
                 self.metrics[phase] = pd.concat(
@@ -1784,6 +1897,20 @@ class Engine:
                             group["lr"] = value
                         stop_requested = bool(stop_tensor.item())
                     self._mlcp_stop_requested = stop_requested
+                if is_training and self._is_main_process():
+                    # Resume points: on SIGTERM/SIGINT, an MLCP stop, and every
+                    # CHECKPOINT_EVERY_MINUTES (a SIGKILL loses at most that).
+                    every = float(self.config.get("CHECKPOINT_EVERY_MINUTES", 0) or 0)
+                    stop = self._stop_signal or getattr(self, "_mlcp_stop_requested", False)
+                    due = (
+                        every > 0
+                        and time.time() - self._last_checkpoint_time >= every * 60
+                        and (batch_idx + 1) % self.gradient_accumulation_steps == 0
+                    )
+                    if stop or (due and batch_idx + 1 < len(dataloader)):
+                        self._save_resume_point(batch_idx + 1)
+                if self._stop_signal:
+                    self._mlcp_stop_requested = True
                 if getattr(self, "_mlcp_stop_requested", False):
                     break
 
@@ -1811,6 +1938,21 @@ class Engine:
                                 config=self.config,
                                 filename_override=save_filename,
                             )
+
+        # Stopped mid-epoch (signal / MLCP): the resume point is written and
+        # the epoch is unfinished, so no epoch summary is logged.
+        if is_training and getattr(self, "_mlcp_stop_requested", False):
+            return None
+
+        # End of the training phase: a resume point before validation, so a
+        # kill during validation does not cost the epoch.
+        if (
+            is_training
+            and self._is_main_process()
+            and not getattr(self, "_mlcp_stop_requested", False)
+            and float(self.config.get("CHECKPOINT_EVERY_MINUTES", 0) or 0) > 0
+        ):
+            self._save_resume_point(len(dataloader))
 
         # Compute average loss for epoch
         avg_loss = sum(epoch_losses) / len(epoch_losses) if epoch_losses else 0.0
@@ -1888,15 +2030,27 @@ class Engine:
 
         return avg_loss
 
-    def save_checkpoint(self, epoch, is_best=False):
-        """Save model checkpoint with enhanced state information. Only rank 0 when DDP."""
+    def save_checkpoint(self, epoch, is_best=False, next_batch=None, path=None):
+        """Save the full training state (utilities/train_state.py). Rank 0 only.
+
+        Args:
+            epoch: 0-based epoch index the state belongs to.
+            next_batch: training batches of ``epoch`` already done; None when
+                the epoch is complete (training and validation).
+            path: target file; default ``checkpoint_epoch_{epoch + 1}.pt``.
+        """
         if not self._is_main_process():
             return
+        from utilities import train_state
+
         # Unwrap DataParallel and DDP so we save the real model state_dict
         m = getattr(self.model, "module", self.model)
         model_for_save = getattr(m, "module", m)
         checkpoint = {
+            "resume_format": train_state.RESUME_FORMAT,
             "epoch": epoch,
+            "next_batch": next_batch,
+            "saved_at": time.time(),
             "model_state_dict": model_for_save.state_dict(),
             "model_class_name": model_for_save.__class__.__name__,
             "model_class_module": model_for_save.__class__.__module__,
@@ -1904,7 +2058,19 @@ class Engine:
             "config": self.config,
             "runname": getattr(self, "runname", None),
             "wandb_run_id": getattr(self.wandb, "id", None) if self.wandb else None,
+            "wandb_step": getattr(self.wandb, "step", None) if self.wandb else None,
             "mlcp_run_id": self.mlcp.id,
+            "step": dict(self.step),
+            "metrics": {
+                phase: df.copy()
+                for phase, df in self.metrics.items()
+                if phase in ("Training", "Validation")
+            },
+            "epoch_losses": list(getattr(self, "_epoch_losses", None) or [])
+            if next_batch is not None
+            else [],
+            "in_optswitch_phase": getattr(self, "in_optswitch_phase", None),
+            "rng": train_state.rng_state(),
         }
 
         # Add scheduler states if available (save what Engine actually uses)
@@ -1925,33 +2091,128 @@ class Engine:
         if getattr(self, "ema", None) is not None:
             checkpoint["ema_state_dict"] = self.ema.state_dict()
 
-        # Add early stopping state if available
-        if hasattr(self, "earlystopping") and self.earlystopping is not None:
-            checkpoint["earlystopping_state"] = {
-                "val_loss_min": getattr(
-                    self.earlystopping, "val_loss_min", float("inf")
-                ),
-                "counter": getattr(self.earlystopping, "counter", 0),
-                "patience": getattr(self.earlystopping, "patience", 0),
+        # Core-GAN discriminator and its optimizer (not part of the model)
+        if getattr(self, "core_gan", None) is not None:
+            checkpoint["core_gan_state"] = {
+                "discriminator": self.core_gan.discriminator.state_dict(),
+                "optimizer": self.core_gan.optimizer.state_dict(),
             }
 
-        # Add training metrics history if available
-        if hasattr(self, "training_metrics") and self.training_metrics:
-            checkpoint["training_metrics_history"] = self.training_metrics
-        if hasattr(self, "validation_metrics") and self.validation_metrics:
-            checkpoint["validation_metrics_history"] = self.validation_metrics
+        # Early stopping: everything that decides "best" and patience
+        if hasattr(self, "earlystopping") and self.earlystopping is not None:
+            es = self.earlystopping
+            checkpoint["earlystopping_state"] = {
+                "val_loss_min": float(getattr(es, "val_loss_min", float("inf"))),
+                "counter": getattr(es, "counter", 0),
+                "patience": getattr(es, "patience", 0),
+                "best_score": getattr(es, "best_score", None),
+                "early_stop": getattr(es, "early_stop", False),
+                "delta": getattr(es, "delta", 0),
+            }
 
-        # Save regular checkpoint
-        checkpoint_path = os.path.join(
+        checkpoint_path = path or os.path.join(
             self.MODELS_DIR, f"checkpoint_epoch_{epoch + 1}.pt"
         )
-        torch.save(checkpoint, checkpoint_path)
+        train_state.atomic_save(checkpoint, checkpoint_path)
+        self._last_checkpoint_time = time.time()
+        if next_batch is not None:
+            self.logger.info(
+                f"Saved resume point: epoch {epoch + 1}, {next_batch} training batches done -> {checkpoint_path}",
+                context="SAVE",
+            )
+        else:
+            self._prune_epoch_checkpoints()
 
         # Save best checkpoint
         if is_best:
             best_path = os.path.join(self.MODELS_DIR, "best_model.pt")
-            torch.save(checkpoint, best_path)
+            train_state.atomic_save(checkpoint, best_path)
             self.logger.info(f"Saved best model at epoch {epoch + 1}", context="SAVE")
+
+    @torch.no_grad()
+    def _log_surgical_panels(self, phase, rows, model_input, gt, pred):
+        """Fixed endoscopic validation frames, SURGICAL_PANELS per epoch.
+
+        Surgical_synthetic: input with rendered highlights | output | clean
+        frame | inpaint weight. Surgical_real: the original frame with its own
+        (real) highlights | the model's output on it | its inpaint weight; no
+        target exists there, this is the use case.
+        """
+        limit = int(self.config.get("SURGICAL_PANELS", 0) or 0)
+        if not limit or not self._is_main_process() or phase != "Validation":
+            return
+        if not (self.wandb or self.mlcp.run is not None):
+            return
+        if getattr(self, "_surgical_panel_epoch", None) != self.step["epoch"]:
+            self._surgical_panel_epoch, self._surgical_panel_count = self.step["epoch"], 0
+        if self._surgical_panel_count >= limit:
+            return
+        i = int(torch.nonzero(rows)[0])
+        k = self._surgical_panel_count
+        self._surgical_panel_count += 1
+
+        def tile(t, row=i):
+            x = t[row : row + 1].detach().float()
+            if x.shape[-2:] != gt["diffuse"].shape[-2:]:
+                x = F.interpolate(x, size=gt["diffuse"].shape[-2:], mode="bilinear")
+            x = F.interpolate(x[:, :3], size=(448, 448), mode="area")[0].clamp(0, 1)
+            return x.expand(3, -1, -1) if x.shape[0] == 1 else x
+
+        synthetic = [tile(gt["rgb_highlighted"]), tile(pred["diffuse"]), tile(gt["diffuse"])]
+        if "inpaint_weight" in pred:
+            synthetic.append(tile(pred["inpaint_weight"]))
+        self._add_image_safely(
+            {},
+            f"images/Surgical_synthetic/{k:02d}",
+            torch.cat(synthetic, -1),
+            "Rendered highlights: input | output | clean frame | inpaint weight",
+            0,
+            phase,
+        )
+        real_input = dict(model_input)
+        real_input["rgb"] = gt["diffuse"][i : i + 1]
+        real_input.pop("inpaint_mask_override", None)
+        amp_ctx = (
+            torch.autocast(device_type="cuda", dtype=self.amp_dtype)
+            if self.use_amp
+            else nullcontext()
+        )
+        with amp_ctx:
+            real = self.model(real_input)
+        real_tiles = [tile(gt["diffuse"]), tile(real["diffuse"], 0)]
+        if "inpaint_weight" in real:
+            real_tiles.append(tile(real["inpaint_weight"], 0))
+        self._add_image_safely(
+            {},
+            f"images/Surgical_real/{k:02d}",
+            torch.cat(real_tiles, -1),
+            "Real highlights (original frame): input | output | inpaint weight",
+            0,
+            phase,
+        )
+
+    def _prune_epoch_checkpoints(self):
+        """Keep the newest KEEP_EPOCH_CHECKPOINTS epoch files (0 = keep all)."""
+        keep = int(self.config.get("KEEP_EPOCH_CHECKPOINTS", 0) or 0)
+        if keep <= 0:
+            return
+        files = glob.glob(os.path.join(self.MODELS_DIR, "checkpoint_epoch_*.pt"))
+        files.sort(key=lambda f: int(re.findall(r"checkpoint_epoch_(\d+)", f)[0]))
+        for old in files[:-keep]:
+            try:
+                os.remove(old)
+            except OSError:
+                pass
+
+    def _save_resume_point(self, next_batch):
+        """Rolling mid-epoch checkpoint (models/last.pt) for the epoch in progress."""
+        from utilities.train_state import LAST_CHECKPOINT
+
+        self.save_checkpoint(
+            self.step["epoch"],
+            next_batch=next_batch,
+            path=os.path.join(self.MODELS_DIR, LAST_CHECKPOINT),
+        )
 
     @contextmanager
     def choose_if_grad(self, mode):
@@ -2203,19 +2464,21 @@ class Engine:
         )
         return True
 
-    def resume_from_run(self, run_identifier: str) -> bool:
+    def resume_from_run(self, run_identifier: str, checkpoint=None) -> bool:
         """
-        Resume training from an existing run.
+        Resume training from an existing run, seamlessly (utilities/train_state.py).
 
         Args:
             run_identifier (str): Run name or run ID to resume from
+            checkpoint: (path, data) already selected and loaded by main.py;
+                default: the most advanced readable checkpoint of the run.
 
         Returns:
             bool: True if resume was successful, False otherwise
         """
-        from utilities.run_resume import get_resume_info, load_checkpoint_for_resume
+        from utilities import train_state
+        from utilities.run_resume import get_resume_info
 
-        # Get resume information
         self.logger.markup = False
         resume_info = get_resume_info(run_identifier, self.RUNS_DIR)
         if resume_info is None:
@@ -2225,13 +2488,12 @@ class Engine:
         # Set up directories using the existing run information
         self._setup_resume_directories(resume_info)
 
-        # Load the latest checkpoint
-        checkpoint_data = load_checkpoint_for_resume(
-            resume_info["latest_checkpoint"], self.device
-        )
-        if checkpoint_data is None:
-            self.logger.error("Failed to load checkpoint data")
-            return False
+        if checkpoint is None:
+            checkpoint = train_state.select_checkpoint(
+                resume_info["models_dir"], log=self.logger.warning
+            )
+        checkpoint_path, checkpoint_data = checkpoint
+        self.logger.info(f"Resuming from {checkpoint_path}", context="RESUME")
 
         # Load model state into unwrapped real model (DataParallel and/or DataParallelWrapper)
         try:
@@ -2263,64 +2525,34 @@ class Engine:
         try:
             if (
                 "LRscheduler_state_dict" in checkpoint_data
-                and hasattr(self, "LRscheduler")
-                and self.LRscheduler is not None
+                and getattr(self, "LRscheduler", None) is not None
             ):
                 self.LRscheduler.load_state_dict(
                     checkpoint_data["LRscheduler_state_dict"]
                 )
-                self.logger.info(
-                    "Loaded LRscheduler state from checkpoint", context="RESUME"
-                )
             if (
                 "LRschedulerPlateau_state_dict" in checkpoint_data
-                and hasattr(self, "LRschedulerPlateau")
-                and self.LRschedulerPlateau is not None
+                and getattr(self, "LRschedulerPlateau", None) is not None
             ):
                 self.LRschedulerPlateau.load_state_dict(
                     checkpoint_data["LRschedulerPlateau_state_dict"]
                 )
-                self.logger.info(
-                    "Loaded LRschedulerPlateau state from checkpoint", context="RESUME"
-                )
-            # Backward-compatibility: legacy single scheduler key
-            if "scheduler_state_dict" in checkpoint_data:
-                loaded = False
-                if hasattr(self, "LRscheduler") and self.LRscheduler is not None:
-                    try:
-                        self.LRscheduler.load_state_dict(
-                            checkpoint_data["scheduler_state_dict"]
-                        )
-                        loaded = True
-                        self.logger.info(
-                            "Loaded legacy scheduler state into LRscheduler",
-                            context="RESUME",
-                        )
-                    except Exception:
-                        pass
-                if (
-                    not loaded
-                    and hasattr(self, "LRschedulerPlateau")
-                    and self.LRschedulerPlateau is not None
+            if "scheduler_state_dict" in checkpoint_data:  # legacy single key
+                for sched in (
+                    getattr(self, "LRscheduler", None),
+                    getattr(self, "LRschedulerPlateau", None),
                 ):
+                    if sched is None:
+                        continue
                     try:
-                        self.LRschedulerPlateau.load_state_dict(
-                            checkpoint_data["scheduler_state_dict"]
-                        )
-                        loaded = True
-                        self.logger.info(
-                            "Loaded legacy scheduler state into LRschedulerPlateau",
-                            context="RESUME",
-                        )
+                        sched.load_state_dict(checkpoint_data["scheduler_state_dict"])
+                        break
                     except Exception:
                         pass
-                if not loaded:
-                    self.logger.warning(
-                        "Found legacy scheduler_state_dict but no compatible scheduler attribute to load into",
-                        context="RESUME",
-                    )
+            self.logger.info("Loaded scheduler states", context="RESUME")
         except Exception as e:
-            self.logger.warning(f"Failed to load scheduler state(s): {e}")
+            self.logger.error(f"Failed to load scheduler state(s): {e}")
+            return False
 
         # Optionally re-apply config LRs over the just-restored optimizer/scheduler state so
         # YAML LR edits take effect on resume (opt-in via REAPPLY_LRS_ON_RESUME).
@@ -2332,50 +2564,81 @@ class Engine:
                     f"Failed to re-apply config LRs on resume: {e}", context="RESUME"
                 )
 
-        # Restore early stopping state if available
-        if (
-            "earlystopping_state" in checkpoint_data
-            and hasattr(self, "earlystopping")
-            and self.earlystopping is not None
-        ):
-            try:
-                es_state = checkpoint_data["earlystopping_state"]
-                self.earlystopping.val_loss_min = es_state.get(
-                    "val_loss_min", float("inf")
+        # EMA: the shadow continues (validation / best / test use it).
+        if self.ema is not None:
+            if "ema_state_dict" in checkpoint_data:
+                self.ema.load_state_dict(checkpoint_data["ema_state_dict"])
+                self.logger.info(
+                    f"Restored EMA ({self.ema.updates} updates)", context="RESUME"
                 )
-                self.earlystopping.counter = es_state.get("counter", 0)
-                self.earlystopping.patience = es_state.get("patience", 0)
-                self.logger.info("Restored early stopping state", context="RESUME")
-            except Exception as e:
-                self.logger.warning(f"Failed to restore early stopping state: {e}")
+            else:
+                # Legacy checkpoint: restart the average from the loaded weights.
+                base = load_target
+                with torch.no_grad():
+                    for name, p in base.named_parameters():
+                        if name in self.ema.shadow:
+                            self.ema.shadow[name].copy_(p.detach())
+                self.logger.warning(
+                    "Checkpoint has no EMA state: EMA restarted from the loaded weights",
+                    context="RESUME",
+                )
 
-        # Restore metrics history if available
-        if "training_metrics_history" in checkpoint_data:
-            self.training_metrics = checkpoint_data["training_metrics_history"]
-            self.logger.info("Restored training metrics history", context="RESUME")
+        # Core-GAN discriminator and its optimizer.
+        if getattr(self, "core_gan", None) is not None:
+            gan_state = checkpoint_data.get("core_gan_state")
+            if gan_state is None:
+                self.logger.warning(
+                    "Checkpoint has no core-GAN state: the discriminator restarts",
+                    context="RESUME",
+                )
+            else:
+                self.core_gan.discriminator.load_state_dict(gan_state["discriminator"])
+                self.core_gan.optimizer.load_state_dict(gan_state["optimizer"])
+                self.logger.info("Restored core-GAN discriminator", context="RESUME")
 
-        if "validation_metrics_history" in checkpoint_data:
-            self.validation_metrics = checkpoint_data["validation_metrics_history"]
-            self.logger.info("Restored validation metrics history", context="RESUME")
+        # Early stopping: best score, patience counter.
+        es_state = checkpoint_data.get("earlystopping_state")
+        if es_state and getattr(self, "earlystopping", None) is not None:
+            for key in ("val_loss_min", "counter", "patience", "best_score", "early_stop", "delta"):
+                if key in es_state:
+                    setattr(self.earlystopping, key, es_state[key])
+            if es_state.get("best_score") is None and np.isfinite(
+                float(es_state.get("val_loss_min", np.inf))
+            ):
+                # Legacy checkpoints lack best_score; it is -val_loss_min.
+                self.earlystopping.best_score = -float(es_state["val_loss_min"])
+            self.logger.info("Restored early stopping state", context="RESUME")
 
-        # Set the starting epoch (checkpoint["epoch"] is 0-based last completed epoch)
-        last_completed_epoch = int(checkpoint_data["epoch"])
-        self.start_epoch = last_completed_epoch + 1
-        self.epochs = self.config["EPOCHS"] + self.start_epoch
+        # Metric history (CSV files and epoch means continue).
+        for phase, df in (checkpoint_data.get("metrics") or {}).items():
+            self.metrics[phase] = df
+        if checkpoint_data.get("in_optswitch_phase") is not None:
+            self.in_optswitch_phase = checkpoint_data["in_optswitch_phase"]
+
+        # Position: next epoch / batch; EPOCHS is the total schedule length.
+        self.start_epoch, self._resume_batch = train_state.resume_position(checkpoint_data)
+        self._resume_epoch_losses = list(checkpoint_data.get("epoch_losses") or [])
+        saved_step = checkpoint_data.get("step")
+        if saved_step:
+            self.step.update(saved_step)
         self.step["epoch"] = self.start_epoch
+        self.epochs = int(self.config["EPOCHS"])
         self.logger.info(
-            f"Resuming training from epoch {self.start_epoch + 1} (1-based; next epoch index {self.start_epoch})",
-            context="RESUME",
-        )
-        self.logger.info(
-            f"Epoch range for this run: {self.start_epoch} to {self.epochs - 1} (total {self.epochs - self.start_epoch} epochs to run)",
+            f"Resuming at epoch {self.start_epoch + 1}/{self.epochs}, "
+            f"training batch {self._resume_batch}",
             context="RESUME",
         )
 
-        # Log resumed-from epoch to WandB so the run summary shows correct continuity
-        if self._is_main_process() and self.wandb is not None:
-            self.wandb.summary["resumed_from_epoch_index"] = last_completed_epoch
-            self.wandb.summary["next_epoch_index"] = self.start_epoch
+        # Trackers: drop what was logged after this checkpoint (it is replayed).
+        if self._is_main_process():
+            try:
+                n = train_state.rewind_mlcp(self.mlcp.run, checkpoint_data.get("saved_at"))
+                if n:
+                    self.logger.info(f"MLCP: removed {n} rows logged after the checkpoint", context="RESUME")
+            except Exception as e:
+                self.logger.warning(f"MLCP rewind failed: {e}", context="RESUME")
+            if self.wandb is not None:
+                self.wandb.summary["resumed_from"] = os.path.basename(checkpoint_path)
 
         # Update wandb run ID if available and re-initialize wandb only if needed.
         if "wandb_run_id" in checkpoint_data and checkpoint_data["wandb_run_id"]:
@@ -2385,18 +2648,14 @@ class Engine:
                 if getattr(self, "wandb", None)
                 else None
             )
-
-            # Only reinitialize WandB if we are not already attached to the correct run.
-            if target_run_id != current_run_id:
+            if target_run_id != current_run_id and not self.config.get("NO_WANDB", False):
                 self.resume_wandb_run_id = target_run_id
-                self.logger.info(
-                    f"Will resume wandb run: {self.resume_wandb_run_id}",
-                    context="RESUME",
-                )
-
-                # Re-initialize wandb with the correct run ID
                 self._reinitialize_wandb()
 
+        # RNG last, so nothing above consumes it.
+        if "rng" in checkpoint_data:
+            train_state.set_rng_state(checkpoint_data["rng"])
+            self.logger.info("Restored RNG states", context="RESUME")
         return True
 
     def _setup_resume_directories(self, resume_info):
@@ -2510,7 +2769,10 @@ class Engine:
         test_idx: Optional[int] = None,
     ):
         """Add image to viz dict and log to wandb and MLCP."""
-        if ("Comparison_panel" in key or "Core_zoom" in key) and self._is_main_process():
+        if (
+            any(k in key for k in ("Comparison_panel", "Core_zoom", "Surgical_"))
+            and self._is_main_process()
+        ):
             log_key = key
             if isinstance(phase, str) and not key.startswith(
                 ("Training/", "Validation/", "Test/")

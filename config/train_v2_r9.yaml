@@ -1,0 +1,145 @@
+# Round 9: long joint run (~24 h): everyday + surgical, generative core fill.
+#
+# - Unmixing (r7 recipe) trains again, now also on endoscopic frames, so
+#   surgical highlights are detected and subtracted, not only filled.
+# - UNMIX.CORE_GENERATOR (r8, big-lama FFC generator) keeps training with
+#   CORE_GAN, jointly: REPLACE_LOSS False. The unmixing's own losses grade its
+#   composite before the generator (diffuse_pre_core) and the generator's
+#   input is detached (core_generator.py), so neither fights the other.
+# - Surgical data in the same corpus (decision 2026-10-11, see
+#   docs in the r9 report): ~25% of each epoch from CholecSeg8k (Cholec80
+#   videos 01-55 only), Hamlyn, EndoVis18, HyperKvasir, C3VD. Never SCARED,
+#   StereoMIS or Cholec80 videos 70-80 (benchmark test data). Surgical rows
+#   get their own validation metrics (Validation/Surgical/*) and W&B panels
+#   (Validation/images/Surgical_synthetic/*, Surgical_real/*).
+# - Surgical highlights: PBR_SURGICAL.TISSUE_MODEL coat, after SurgAware's
+#   path-traced scenes (smoothed MoGe geometry, micro-relief bump from the
+#   frame's texture, wet clear coat over a rough base lobe, brightness from the
+#   frame's irradiance). The shape-from-shading model drew worm-like streaks.
+# - Seamless resume: models/last.pt every CHECKPOINT_EVERY_MINUTES, at the end
+#   of each training phase and on SIGTERM/SIGINT; every checkpoint carries the
+#   EMA, the discriminator, RNGs, counters, metric history and the W&B step.
+#   Resume (same config):
+#     URA_UNIT=ura-train-r9 setsid nohup scripts/launch_capped.sh tmp/v2_r9/train.log \
+#       config/train_v2_r9.yaml --resume-run <run name> [--resume-from epoch:N|last|PATH] \
+#       > /dev/null 2>&1 < /dev/null &
+#   EPOCHS may be raised on resume to extend the run.
+# - LR schedule: STEPWISE now counts the sampled epoch (it never decayed
+#   before: step size was the full dataset length): LR x0.5 every EPOCHS/4.
+#
+# Warm start: stilted-wood-22 (r8) EMA: r7's unmixing + the fine-tuned generator.
+#
+# Launch (shared GB10, 40 GB GPU cap):
+#   URA_UNIT=ura-train-r9 setsid nohup scripts/launch_capped.sh tmp/v2_r9/train.log \
+#     config/train_v2_r9.yaml > /dev/null 2>&1 < /dev/null &
+BASE_CONFIG: train_v2_r7.yaml
+
+parameters:
+  NOTES:
+    value: "v2 r9: joint everyday+surgical (coat highlights), unmixing + generative core fill (CORE_GAN), seamless resume; warm start stilted-wood-22"
+  INIT_WEIGHTS:
+    value: "$RESULTS_DIR/r8_init/r8_ema_weights.pt"
+
+  MODEL:
+    value:
+      UNMIX:
+        CORE_GENERATOR:
+          ENABLED: True
+          WEIGHTS: DATA/models/lama/big-lama.pt  # overwritten by INIT_WEIGHTS
+          THRESHOLD: 0.95
+          GROW: 4
+          CROP: 384
+          MIN_CORE: 64
+          LR: 5.0e-5
+
+  CORE_GAN:
+    value:
+      ENABLED: True
+      REPLACE_LOSS: False
+      WEIGHT_ADV: 0.3
+      WEIGHT_FM: 100.0
+      WEIGHT_PERCEPTUAL: 1.0
+      WEIGHT_GRAM: 0.5
+      WEIGHT_LOWFREQ: 1.0
+      LOWFREQ_POOL: 8
+      R1: 0.001
+      D_LR: 1.0e-4
+      D_WARMUP_STEPS: 300  # r8 checkpoints did not store the discriminator: it restarts
+
+  DATASETS:  # merged into the base corpus
+    value:
+      CHOLECSEG8K:  # laparoscopic cholecystectomy, Cholec80 videos 01-55
+        VAL_SCENES: [video52, video55]
+        TARGET_SIZE: [896, 896]
+        RESIZE_MODE: "resize+crop"
+        SAMPLE_EVERY_N: 2
+        LOAD_RGB_ONLY: True
+        MAX_HIGHLIGHT_COVERAGE: 0.08
+      HAMLYN:  # in vivo laparoscopy / endoscopy, 22 rectified sequences
+        VAL_SCENES: [rectified24, rectified25]
+        TARGET_SIZE: [896, 896]
+        RESIZE_MODE: "resize+crop"
+        SAMPLE_EVERY_N: 10
+        LOAD_RGB_ONLY: True
+        MAX_HIGHLIGHT_COVERAGE: 0.08
+      ENDOVIS18:  # robotic (da Vinci) porcine nephrectomy
+        TRAIN_SCENES: [train_seq]
+        VAL_SCENES: [test_seq]
+        TARGET_SIZE: [896, 896]
+        RESIZE_MODE: "resize+crop"
+        SAMPLE_EVERY_N: 1
+        LOAD_RGB_ONLY: True
+        MAX_HIGHLIGHT_COVERAGE: 0.08
+      HYPERKVASIR:  # upper / lower GI endoscopy
+        TRAIN_SCENES: [train]
+        VAL_SCENES: [valid]
+        TARGET_SIZE: [896, 896]
+        RESIZE_MODE: "resize+crop"
+        SAMPLE_EVERY_N: 1
+        LOAD_RGB_ONLY: True
+        MAX_HIGHLIGHT_COVERAGE: 0.08
+      C3VD:  # colonoscope in silicone colon phantoms
+        VAL_SCENES: [trans_t4, desc_t4]
+        TARGET_SIZE: [896, 896]
+        RESIZE_MODE: "resize+crop"
+        SAMPLE_EVERY_N: 1
+        LOAD_RGB_ONLY: True
+        MAX_HIGHLIGHT_COVERAGE: 0.08
+  DATASET_SAMPLING:
+    value:
+      WEIGHTS:  # merged: surgical ~25% of the epoch (everyday corpus totals 14.5)
+        CHOLECSEG8K: 1.5
+        HAMLYN: 1.0
+        HYPERKVASIR: 1.0
+        ENDOVIS18: 0.75
+        C3VD: 0.5
+  PBR_SURGICAL:
+    value:
+      TISSUE_MODEL: coat
+      WET_COVERAGE: [0.85, 1.0]
+  VAL_PBR_SURGICAL:  # frozen eval: mid-range coat (draws are also seeded per batch)
+    value:
+      TISSUE_MODEL: coat
+      WET_COVERAGE: 1.0
+      COAT_WEIGHT: 0.5
+      COAT_ROUGHNESS: 0.12
+      WETNESS_CONTRAST: 0.45
+      BASE_ROUGHNESS: 0.47
+      RELIEF_AMPLITUDE: 0.4
+      REFERENCE_ALBEDO: 0.6
+      COAT_EXPOSURE: 1.5
+      BLOOM_SIGMA: 3.0
+      BLOOM_STRENGTH: 0.02
+
+  LR_SCHEDULER:
+    value:
+      ONPLATEAU: {PATIENCE: 5, FACTOR: 0.1}
+      STEPWISE: {N_STEPS: 4, GAMMA: 0.5}
+  EPOCHS:
+    value: 18
+  CHECKPOINT_EVERY_MINUTES:
+    value: 30
+  KEEP_EPOCH_CHECKPOINTS:
+    value: 0  # keep all (3 GB each)
+  SURGICAL_PANELS:
+    value: 8
