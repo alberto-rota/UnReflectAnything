@@ -6,8 +6,13 @@
 #   CORE_GAN, jointly: REPLACE_LOSS False. The unmixing's own losses grade its
 #   composite before the generator (diffuse_pre_core) and the generator's
 #   input is detached (core_generator.py), so neither fights the other.
-# - Surgical data in the same corpus (decision 2026-10-11, see
-#   docs in the r9 report): ~25% of each epoch from CholecSeg8k (Cholec80
+# - Surgical data in the same corpus, not a separate surgical model
+#   (2026-10-11): the endoscopic sets are small and redundant (17 Cholec80
+#   videos, a few EndoVis / Hamlyn sequences) and their "clean" frames still
+#   hold real highlights, while the everyday corpus has true clean targets and
+#   the texture variety the generative fill needs; one model, with the
+#   surgical rows scored apart, and a surgical-only fine-tune from it remains
+#   possible if Validation/Surgical/* lags. ~25% of each epoch from CholecSeg8k (Cholec80
 #   videos 01-55 only), Hamlyn, EndoVis18, HyperKvasir, C3VD. Never SCARED,
 #   StereoMIS or Cholec80 videos 70-80 (benchmark test data). Surgical rows
 #   get their own validation metrics (Validation/Surgical/*) and W&B panels
@@ -27,7 +32,13 @@
 # - LR schedule: STEPWISE now counts the sampled epoch (it never decayed
 #   before: step size was the full dataset length): LR x0.5 every EPOCHS/4.
 #
-# Warm start: stilted-wood-22 (r8) EMA: r7's unmixing + the fine-tuned generator.
+# Warm start: stilted-wood-22 (r8) epoch-6 EMA (scripts/export_ema_weights.py):
+# r7's unmixing + the fine-tuned generator. r8 eval (scratchpad r4eval, same
+# images as r7): synthetic region -0.13 dB / core -0.22 vs r7, clipped-core
+# texture 0.51 -> 0.71 (zero-shot LaMa 0.67), LPIPS 0.102 -> 0.106; Hypersim
+# region -0.20 / core -0.82, texture 0.55 -> 0.61. Left: r7's tinted blend
+# band around the core (magenta on wood) and white-in-GT false-positive cores
+# (windows, curtains): both are the unmixing's, which trains again here.
 #
 # Launch (shared GB10, 40 GB GPU cap):
 #   URA_UNIT=ura-train-r9 setsid nohup scripts/launch_capped.sh tmp/v2_r9/train.log \
@@ -136,7 +147,7 @@ parameters:
       ONPLATEAU: {PATIENCE: 5, FACTOR: 0.1}
       STEPWISE: {N_STEPS: 4, GAMMA: 0.5}
   EPOCHS:
-    value: 18
+    value: 16  # ~1.5 h/epoch (2400 samples, batch 2 x 2) -> ~24-26 h; raise on resume to extend
   CHECKPOINT_EVERY_MINUTES:
     value: 30
   KEEP_EPOCH_CHECKPOINTS:
