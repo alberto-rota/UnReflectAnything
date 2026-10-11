@@ -24,7 +24,8 @@
 # - Seamless resume: models/last.pt every CHECKPOINT_EVERY_MINUTES, at the end
 #   of each training phase and on SIGTERM/SIGINT; every checkpoint carries the
 #   EMA, the discriminator, RNGs, counters, metric history and the W&B step.
-#   Resume (same config):
+#   Stop for a later resume: scripts/stop_run.sh ura-train-r9 (SIGTERM to the
+#   trainer only; it writes models/last.pt). Resume (same config):
 #     URA_UNIT=ura-train-r9 setsid nohup scripts/launch_capped.sh tmp/v2_r9/train.log \
 #       config/train_v2_r9.yaml --resume-run <run name> [--resume-from epoch:N|last|PATH] \
 #       > /dev/null 2>&1 < /dev/null &
@@ -147,7 +148,7 @@ parameters:
       ONPLATEAU: {PATIENCE: 5, FACTOR: 0.1}
       STEPWISE: {N_STEPS: 4, GAMMA: 0.5}
   EPOCHS:
-    value: 16  # ~1.5 h/epoch (2400 samples, batch 2 x 2) -> ~24-26 h; raise on resume to extend
+    value: 7  # ~3.9 h/epoch while Blender renders share the GPU (10.9 s/batch), ~1.5 h alone -> ~11-27 h
   CHECKPOINT_EVERY_MINUTES:
     value: 30
   KEEP_EPOCH_CHECKPOINTS:
