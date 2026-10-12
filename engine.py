@@ -29,6 +29,7 @@ from utilities.masking import (
     patch_masks,
 )
 from utilities.specular_rendering import srgb_to_linear
+from utilities.real_highlights import real_highlight_labels, real_highlight_scores
 from highlight_render import HighlightRender
 from utilities.ablation import Ablation
 from utilities import engine_helpers
@@ -340,6 +341,14 @@ class Engine:
                 self.config.get("WEIGHT_DATASET_HOLE_BRIGHTNESS", 0.0) or 0.0
             ),
             dataset_hole_margin=float(self.config.get("DATASET_HOLE_MARGIN", 0.05)),
+            weight_real_radiance=float(
+                (self.config.get("REAL_HIGHLIGHTS", {}) or {}).get("WEIGHT_RADIANCE", 0.0)
+                if (self.config.get("REAL_HIGHLIGHTS", {}) or {}).get("ENABLED", False)
+                else 0.0
+            ),
+            real_radiance_floor=float(
+                (self.config.get("REAL_HIGHLIGHTS", {}) or {}).get("RADIANCE_FLOOR", 0.1)
+            ),
             weight_texture_perceptual=float(
                 self.config.get("WEIGHT_TEXTURE_PERCEPTUAL", 0.0) or 0.0
             ),
@@ -377,6 +386,7 @@ class Engine:
                 lowfreq_pool=int(core_gan_cfg.get("LOWFREQ_POOL", 8)),
                 r1=float(core_gan_cfg.get("R1", 0.001)),
                 lr=float(core_gan_cfg.get("D_LR", 1e-4)),
+                mask_untrusted_real=bool(core_gan_cfg.get("MASK_UNTRUSTED_REAL", False)),
             ).to(self.device)
             self.core_gan_replace_loss = bool(core_gan_cfg.get("REPLACE_LOSS", True))
             # The discriminator starts from scratch: let it learn the
@@ -1420,6 +1430,48 @@ class Engine:
                         patch_size=self._unwrap_model().patch_size,
                     )
 
+                ### REAL HIGHLIGHTS: the photo's own speculars (utilities/
+                # real_highlights.py) become detector positives and repair
+                # holes graded without a target; bright pixels the labels are
+                # unsure about leave every "keep the photo" loss.
+                real_highlight = None
+                rh_cfg = self.config.get("REAL_HIGHLIGHTS", {}) or {}
+                if rh_cfg.get("ENABLED", False) and (is_training or rh_cfg.get("IN_VALIDATION", False)):
+                    real_highlight, real_unsure = real_highlight_labels(
+                        clean_rgb,
+                        sample["surgical"].to(self.device).bool().view(-1)
+                        if "surgical" in sample
+                        else None,
+                        rh_cfg,
+                        gloss=highlight_result.get("gloss_prior"),
+                    )
+                    if paired_rows is not None:
+                        real_highlight = real_highlight & ~paired_rows
+                        real_unsure = real_unsure & ~paired_rows
+                    # A rendered highlight on top keeps the pixel a positive.
+                    highlight_target = torch.maximum(
+                        highlight_target, real_highlight.to(highlight_target.dtype)
+                    )
+                    margin = int(rh_cfg.get("SUPERVISION_MARGIN", 6))
+                    untrusted = real_unsure | (
+                        F.max_pool2d(real_highlight.float(), 2 * margin + 1, 1, margin) > 0
+                    )
+                    pixel_supervision_mask = pixel_supervision_mask * (
+                        ~untrusted
+                    ).to(pixel_supervision_mask.dtype)
+                    if rh_cfg.get("HOLES", True):
+                        pixel_inpaint_mask = pixel_inpaint_mask | real_highlight
+                        dataset_hole = (
+                            real_highlight
+                            if dataset_hole is None
+                            else dataset_hole | real_highlight
+                        )
+                    patch_inpaint_mask, patch_supervision_mask = patch_masks(
+                        pixel_inpaint_mask,
+                        pixel_supervision_mask,
+                        patch_size=self._unwrap_model().patch_size,
+                    )
+
                 ### UNMIX targets: the linear radiance the renderer added, and
                 # the region where the clean image differs at all from the
                 # input (the full falloff, not only the thresholded hole).
@@ -1461,6 +1513,12 @@ class Engine:
                     gt_decomposition["repair_region"] = repair_region
                 if dataset_hole is not None:
                     gt_decomposition["dataset_hole"] = dataset_hole
+                if real_highlight is not None:
+                    gt_decomposition["real_highlight"] = real_highlight
+                    # The detector learns them although no pixel target exists.
+                    gt_decomposition["highlight_valid"] = (
+                        pixel_supervision_mask.bool() | real_highlight
+                    )
                 surgical_rows = (
                     sample["surgical"].to(self.device).bool().view(-1)
                     if "surgical" in sample
@@ -1760,6 +1818,22 @@ class Engine:
                     self._log_surgical_panels(
                         phase, rows, model_input, gt_decomposition, pred_decomposition
                     )
+                # The deployment case: the photo's own highlights, no synthetic
+                # ones (RealHL/*, labels from utilities/real_highlights.py).
+                if not is_training and rh_cfg.get("EVAL", rh_cfg.get("ENABLED", False)):
+                    every = int(rh_cfg.get("EVAL_EVERY", 2) or 1)
+                    if batch_idx % every == 0:
+                        metrics.update(
+                            self._real_highlight_metrics(
+                                phase,
+                                model_input,
+                                gt_decomposition,
+                                surgical_rows,
+                                paired_rows,
+                                highlight_result.get("gloss_prior"),
+                                rh_cfg,
+                            )
+                        )
 
                 # Update the metrics dataframe
                 self.metrics[phase] = pd.concat(
@@ -2131,6 +2205,89 @@ class Engine:
             self.logger.info(f"Saved best model at epoch {epoch + 1}", context="SAVE")
 
     @torch.no_grad()
+    def _real_highlight_metrics(
+        self, phase, model_input, gt, surgical_rows, paired_rows, gloss, cfg
+    ):
+        """RealHL/{Surgical,Everyday}/*: the model on the clean frames.
+
+        The clean validation frame still has its own highlights. Run the model
+        on it and score detection and removal on the labelled ones (recall,
+        removed share of their excess brightness, mean change elsewhere).
+        Everyday frames with labels also go to images/Real_everyday panels.
+        """
+        rgb = gt["diffuse"][:, :3].float()
+        b = rgb.shape[0]
+        surgical = (
+            surgical_rows.view(-1).bool()
+            if surgical_rows is not None
+            else torch.zeros(b, dtype=torch.bool, device=rgb.device)
+        )
+        keep = torch.ones(b, dtype=torch.bool, device=rgb.device)
+        if paired_rows is not None:
+            keep = keep & ~paired_rows.view(-1).bool()
+        # Everyday labels are scored too, but only as candidates: there the
+        # cues also catch white objects (see config/train_v2_r10.yaml).
+        eval_cfg = dict(cfg, EVERYDAY=True, MIN_GLOSS=cfg.get("EVAL_MIN_GLOSS", 0.5))
+        positive, _ = real_highlight_labels(rgb, surgical, eval_cfg, gloss=gloss)
+        has = positive.flatten(1).any(1) & keep
+        if not bool(has.any()):
+            return {}
+        real_input = dict(model_input)
+        real_input["rgb"] = rgb
+        real_input.pop("inpaint_mask_override", None)
+        amp_ctx = (
+            torch.autocast(device_type="cuda", dtype=self.amp_dtype)
+            if self.use_amp
+            else nullcontext()
+        )
+        with torch.no_grad(), amp_ctx:
+            out = self.model(real_input)
+        output = out["diffuse"][:, :3].float().clamp(0, 1)
+        if output.shape[-2:] != rgb.shape[-2:]:
+            output = F.interpolate(output, size=rgb.shape[-2:], mode="bilinear", align_corners=False)
+        threshold = float(self.config.INPAINT_MASK_THRESHOLD)
+        metrics = {}
+        for name, rows in (("Surgical", has & surgical), ("EverydayCandidates", has & ~surgical)):
+            if not bool(rows.any()):
+                continue
+            scores = real_highlight_scores(
+                rgb[rows], output[rows], out["highlight"][rows], positive[rows], threshold
+            )
+            metrics.update({f"RealHL/{name}/{k}": float(v) for k, v in scores.items()})
+        self._log_real_panels(phase, has & ~surgical, rgb, output, out, positive)
+        return metrics
+
+    def _log_real_panels(self, phase, rows, rgb, output, out, positive):
+        """images/Real_everyday/{k}: photo | output | detector | labels (REAL_PANELS per epoch)."""
+        limit = int(self.config.get("REAL_PANELS", 0) or 0)
+        if not limit or not self._is_main_process() or phase != "Validation":
+            return
+        if not (self.wandb or self.mlcp.run is not None) or not bool(rows.any()):
+            return
+        if getattr(self, "_real_panel_epoch", None) != self.step["epoch"]:
+            self._real_panel_epoch, self._real_panel_count = self.step["epoch"], 0
+        if self._real_panel_count >= limit:
+            return
+        i = int(torch.nonzero(rows)[0])
+        k = self._real_panel_count
+        self._real_panel_count += 1
+
+        def tile(t):
+            x = t[i : i + 1].detach().float()
+            if x.shape[-2:] != rgb.shape[-2:]:
+                x = F.interpolate(x, size=rgb.shape[-2:], mode="bilinear")
+            x = F.interpolate(x[:, :3], size=(448, 448), mode="area")[0].clamp(0, 1)
+            return x.expand(3, -1, -1) if x.shape[0] == 1 else x
+
+        self._add_image_safely(
+            {},
+            f"images/Real_everyday/{k:02d}",
+            torch.cat([tile(rgb), tile(output), tile(out["highlight"]), tile(positive.float())], -1),
+            "Real highlights (original photo): input | output | detector | real-highlight labels",
+            0,
+            phase,
+        )
+
     def _log_surgical_panels(self, phase, rows, model_input, gt, pred):
         """Fixed endoscopic validation frames, SURGICAL_PANELS per epoch.
 
@@ -2804,7 +2961,7 @@ class Engine:
     ):
         """Add image to viz dict and log to wandb and MLCP."""
         if (
-            any(k in key for k in ("Comparison_panel", "Core_zoom", "Surgical_"))
+            any(k in key for k in ("Comparison_panel", "Core_zoom", "Surgical_", "Real_"))
             and self._is_main_process()
         ):
             log_key = key

@@ -1,0 +1,71 @@
+# Round 10: the photo's own (real) highlights, not only rendered ones.
+#
+# Problem (2026-10-12, r9 epoch-2 EMA on unmodified frames, scratchpad
+# realhl probe): the detector marks 0-4% of the visible speculars on real
+# surgical frames (HyperKvasir, EndoVis18, CholecSeg8k, Hamlyn, C3VD) and on
+# COCO/Places, against ~75% recall on rendered highlights. Given the speculars
+# as the hole (mask override) the same weights remove 20-100% of their excess
+# brightness: the fill works, the detector learned the renderer's signature.
+# Cause: real highlights were never positives. Pixels brighter than 0.93 were
+# dropped from every loss (DATASET_HIGHLIGHT_*), their dimmer rims were
+# supervised as "keep the photo", MATTE_BRIGHT_NEGATIVES adds bright negatives.
+#
+# REAL_HIGHLIGHTS (utilities/real_highlights.py) labels the frame's own
+# speculars before the synthetic render: bright near-white spots that stand
+# out from every side (top-hat), on coloured tissue, not inside a dark
+# overlay or a large white area. Endoscopic rows only: on everyday photos the
+# same cues also fire on white paint, trusses and lit shelves, even gated by
+# the DMS46 gloss prior, so there real-highlight supervision stays with the
+# rendered Hypersim pairs. Labels become detector positives, repair holes
+# graded without a target (ring brightness bound, radiance floor on the
+# clipped core), and untrusted for every "keep the photo" loss; near misses
+# (instruments, pale glints) are untrusted only. CORE_GAN.MASK_UNTRUSTED_REAL:
+# the discriminator's real crops show the fill, not the photo's highlight,
+# where the photo is untrusted.
+# Validation: RealHL/Surgical/{recall,removed,changed,pixels} from the model
+# run on the clean frames (the deployment case), images/Real_everyday panels.
+#
+# Warm start: lunar-surf-24 (r9) EMA.
+# Launch (shared GB10, 40 GB GPU cap):
+#   URA_UNIT=ura-train-r10 setsid nohup scripts/launch_capped.sh tmp/v2_r10/train.log \
+#     config/train_v2_r10.yaml > /dev/null 2>&1 < /dev/null &
+# Stop / resume: scripts/stop_run.sh ura-train-r10; same line + --resume-run <run name>.
+BASE_CONFIG: train_v2_r9.yaml
+
+parameters:
+  NOTES:
+    value: "v2 r10: real (dataset) surgical highlights as detector positives + target-free holes; warm start lunar-surf-24"
+  INIT_WEIGHTS:
+    value: "$RESULTS_DIR/r9_init/r9_ema_weights.pt"
+  REAL_HIGHLIGHTS:
+    value:
+      ENABLED: True
+      EVERYDAY: False
+      HOLES: True
+      MIN_PEAK: 0.9
+      MAX_CHROMA: 0.3
+      SPOT_SIZE: 31
+      MIN_CONTRAST: 0.15
+      DARK_LUMA: 0.1
+      MAX_DARK: 0.3
+      DARK_WINDOW: 41
+      RING: 21
+      RING_MIN_COLOUR: 0.1
+      DENSITY_WINDOW: 31
+      MAX_DENSITY: 0.6
+      MAX_AREA: 0.05
+      GROW: 2
+      UNSURE_PEAK: 0.85
+      UNSURE_GROW: 5
+      SUPERVISION_MARGIN: 6
+      WEIGHT_RADIANCE: 2.0
+      RADIANCE_FLOOR: 0.1
+      EVAL: True
+      EVAL_EVERY: 2
+  WEIGHT_DATASET_HOLE_BRIGHTNESS:
+    value: 1.0
+  CORE_GAN:
+    value:
+      MASK_UNTRUSTED_REAL: True
+  REAL_PANELS:
+    value: 6

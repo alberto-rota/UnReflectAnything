@@ -75,8 +75,14 @@ class CoreGAN(nn.Module):
         r1: float = 0.001,
         lr: float = 1e-4,
         ndf: int = 64,
+        mask_untrusted_real: bool = False,
     ):
         super().__init__()
+        # Real crops show the photo, real highlights included: where the clean
+        # target is untrusted, the real crop takes the (detached) fill instead,
+        # so neither the discriminator nor feature matching asks for the
+        # highlight back.
+        self.mask_untrusted_real = bool(mask_untrusted_real)
         self.weight_adv = float(weight_adv)
         self.weight_fm = float(weight_fm)
         self.weight_perceptual = float(weight_perceptual)
@@ -105,9 +111,13 @@ class CoreGAN(nn.Module):
         hole = prediction["core_hole"].float()
         if valid is None:
             valid = torch.ones_like(hole)
+        real = ground_truth["diffuse"].float()
+        if self.mask_untrusted_real:
+            trusted = valid.float()
+            real = real * trusted + prediction["diffuse"].float().detach() * (1 - trusted)
         return {
             "fake": _crops(prediction["diffuse"].float(), crops),
-            "real": _crops(ground_truth["diffuse"].float(), crops).detach(),
+            "real": _crops(real, crops).detach(),
             "hole": _crops(hole, crops).detach(),
             "ramp": _crops(prediction["core_ramp"].float(), crops).detach(),
             "valid": _crops(valid.float(), crops).detach(),

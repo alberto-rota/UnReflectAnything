@@ -139,6 +139,8 @@ class UnReflectLoss(nn.Module):
         weight_diffuse_region: float = 0.0,  # L1+SSIM of the composite on the repair region
         weight_diffuse_grad_region: float = 0.0,  # Gradient L1 on the repair region
         weight_dataset_hole_brightness: float = 0.0,  # Ring-relative bound in dataset holes
+        weight_real_radiance: float = 0.0,  # Radiance floor on clipped real highlights
+        real_radiance_floor: float = 0.1,
         # Texture of the inpainted core (utilities/texture_losses.py).
         weight_texture_perceptual: float = 0.0,  # VGG feature distance to the clean core
         weight_texture_gram: float = 0.0,  # Gram (texture statistics) vs the clean core
@@ -201,6 +203,8 @@ class UnReflectLoss(nn.Module):
             weight_dataset_hole_brightness or 0.0
         )
         self.dataset_hole_margin = float(dataset_hole_margin)
+        self.weight_real_radiance = float(weight_real_radiance or 0.0)
+        self.real_radiance_floor = float(real_radiance_floor)
         self.weight_texture_perceptual = float(weight_texture_perceptual or 0.0)
         self.weight_texture_gram = float(weight_texture_gram or 0.0)
         self.weight_texture_continuation = float(weight_texture_continuation or 0.0)
@@ -335,7 +339,7 @@ class UnReflectLoss(nn.Module):
                 pred_h = pred_comp.clamp(0, 1)
                 gt_h = gt_comp.clamp(0, 1)
                 valid_h = (
-                    pixel_supervision_mask.float()
+                    ground_truth.get("highlight_valid", pixel_supervision_mask).float()
                     if self.hlreg_mask_dataset_highlights
                     else torch.ones_like(gt_h)
                 )
@@ -637,6 +641,7 @@ class UnReflectLoss(nn.Module):
         total = (
             total
             + self.weight_dataset_hole_brightness * losses["DatasetHoleBrightness"]
+            + self.weight_real_radiance * losses["RealRadiance"]
         )
         total = total + self.weight_texture_perceptual * losses["TexturePerceptual"]
         total = total + self.weight_texture_gram * losses["TextureGram"]
@@ -679,6 +684,7 @@ class UnReflectLoss(nn.Module):
             "DiffuseGradRegion",
             "DatasetHoleBrightness",
             "DatasetHoleFrac",
+            "RealRadiance",
             "TexturePerceptual",
             "TextureGram",
             "TextureContinuation",
@@ -741,6 +747,20 @@ class UnReflectLoss(nn.Module):
                 losses["ContextCopy"] = self.masked_l1_loss(
                     prediction["context_copy"], ground_truth["diffuse"][:, :3], copied
                 )
+        if "real_highlight" in ground_truth and "radiance" in prediction:
+            # A clipped real highlight lost the surface under it: the radiance
+            # there must reach the unmix's "lost" level so the core is filled.
+            # Its size is unknown, so only a floor is taught.
+            rgb_in = ground_truth["rgb_highlighted"]
+            core = ground_truth["real_highlight"].float() * (
+                rgb_in.amax(1, keepdim=True) >= 0.94
+            ).float()
+            radiance = prediction["radiance"].float()
+            if core.shape[-2:] != radiance.shape[-2:]:
+                core = F.interpolate(core, size=radiance.shape[-2:], mode="nearest")
+            if core.sum() > 0:
+                short = (self.real_radiance_floor - radiance.amax(1, keepdim=True)).relu()
+                losses["RealRadiance"] = (short * core).sum() / core.sum()
         if "dataset_hole" in ground_truth and "diffuse" in prediction:
             hole = ground_truth["dataset_hole"].float()
             losses["DatasetHoleFrac"] = hole.mean().detach()
