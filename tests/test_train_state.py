@@ -97,3 +97,22 @@ def test_seeded_samples_replay_after_a_skip():
     assert [view[k] for k in sampler] == full[6:]
     sampler.set_epoch(3)
     assert [view[k] for k in sampler] != full
+
+
+def test_wandb_replay_guard_skips_steps_logged_before_a_crash():
+    from types import SimpleNamespace
+
+    from engine import Engine
+
+    eng = SimpleNamespace(
+        wandb_replay_marks={"Step/batch": 100, "Step/valbatch": 40, "Step/epoch": 3},
+        step={"Training_batch": 90, "Validation_batch": 41},
+    )
+    logged = lambda **kw: Engine._wandb_already_logged(eng, **kw)  # noqa: E731
+    assert logged(payload={"Step/batch": 100, "Training/Loss": 1.0})
+    assert not logged(payload={"Step/batch": 101})
+    assert not logged(payload={"Step/valbatch": 41})
+    assert logged(payload={"Step/epoch": 2}) and not logged(payload={"Step/epoch": 3})
+    assert logged(phase="Training") and not logged(phase="Validation")
+    eng.wandb_replay_marks = {}
+    assert not logged(payload={"Step/batch": 1}) and not logged(phase="Training")

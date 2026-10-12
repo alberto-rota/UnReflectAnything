@@ -591,6 +591,10 @@ def transforms(height, width):
     }
 
 
+# Step metrics the W&B charts use as x-axes (see _define_wandb_metrics).
+REPLAY_STEP_KEYS = ("Step/batch", "Step/valbatch", "Step/epoch")
+
+
 def wandb(config, model=None, notes="", no_wandb=False, resume_wandb_run_id=None, resume_step=None):
     """
     Initialize Weights & Biases tracking.
@@ -600,9 +604,9 @@ def wandb(config, model=None, notes="", no_wandb=False, resume_wandb_run_id=None
     use this same function so the invariant holds.
     """
     if no_wandb:
-        return {"wandb": None, "testtable": None}
+        return {"wandb": None, "testtable": None, "wandb_replay_marks": {}}
     if config.get("DISTRIBUTE") == "ddp" and config.get("RANK", 0) != 0:
-        return {"wandb": None, "testtable": None}
+        return {"wandb": None, "testtable": None, "wandb_replay_marks": {}}
 
     # Find existing run if specified
     logger.set_context("WANDB")
@@ -610,6 +614,7 @@ def wandb(config, model=None, notes="", no_wandb=False, resume_wandb_run_id=None
     run_id = None
     resume_run = None
     last_step = None
+    existing_summary = {}
 
     # Check for resume wandb run ID first (from resume functionality)
     if resume_wandb_run_id:
@@ -626,6 +631,19 @@ def wandb(config, model=None, notes="", no_wandb=False, resume_wandb_run_id=None
                 logger.info(f"Found existing wandb run to resume: {run_id}")
                 resume_run = True
                 last_step = getattr(existing_run, "lastHistoryStep", None)
+                existing_summary = {
+                    k: existing_run.summary.get(k) for k in REPLAY_STEP_KEYS
+                }
+                for k in [k for k, v in existing_summary.items() if v is None and last_step]:
+                    # Summary can miss a key (e.g. a session that crashed on
+                    # resume); read the run's recent history instead.
+                    values = [
+                        row[k]
+                        for row in existing_run.scan_history(
+                            keys=[k], min_step=max(0, int(last_step) - 5000)
+                        )
+                    ]
+                    existing_summary[k] = max(values) if values else None
             else:
                 logger.warning(f"Wandb run {run_id} not found, will create new run")
                 resume_run = None
@@ -661,7 +679,9 @@ def wandb(config, model=None, notes="", no_wandb=False, resume_wandb_run_id=None
 
     # Initialize WandB
     stderr_capture = io.StringIO()
-    common = dict(
+    # Settings are built per call: wandb.init writes resume_from/resume into
+    # the object it is given, so a shared one breaks the fallback init.
+    common = lambda: dict(  # noqa: E731
         entity=config.get("WANDB_ENTITY", "unreflect-anything"),
         project=config.get("WANDB_PROJECT", "UnReflectAnything"),
         config=config,
@@ -669,18 +689,23 @@ def wandb(config, model=None, notes="", no_wandb=False, resume_wandb_run_id=None
         settings=weightsandbiases.Settings(code_dir="."),
     )
     wandb_instance = None
+    replay_marks = {}
     with contextlib.redirect_stderr(stderr_capture):
         # Resume from an older checkpoint: rewind the run to the checkpoint's
-        # step so the replayed steps replace the abandoned ones.
+        # step so the replayed steps replace the abandoned ones. Rewind is a
+        # W&B private preview (WANDB_REWIND: True once the account has it): a
+        # refused rewind makes the next resume in this process start at step 0
+        # and overwrite the run's history.
         if (
-            resume_run is not None
+            config.get("WANDB_REWIND", False)
+            and resume_run is not None
             and resume_step is not None
             and last_step is not None
             and int(resume_step) <= int(last_step)
         ):
             try:
                 wandb_instance = weightsandbiases.init(
-                    **common, resume_from=f"{run_id}?_step={int(resume_step)}"
+                    **common(), resume_from=f"{run_id}?_step={int(resume_step)}"
                 )
                 logger.info(f"Rewound wandb run {run_id} to step {int(resume_step)} (was {last_step})")
             except Exception as e:
@@ -688,10 +713,25 @@ def wandb(config, model=None, notes="", no_wandb=False, resume_wandb_run_id=None
                 wandb_instance = None
         if wandb_instance is None:
             wandb_instance = weightsandbiases.init(
-                **common,
+                **common(),
                 resume=("must" if resume_run is not None else "allow"),
                 id=run_id,
             )
+            # Without a rewind the run keeps what it logged past the checkpoint
+            # (a crash, not a graceful stop). The engine does not log those
+            # steps again, so the curves keep one point per step.
+            if resume_run is not None and last_step is not None and wandb_instance.step <= int(last_step):
+                wandb_instance.finish(exit_code=1)
+                raise RuntimeError(
+                    f"W&B resumed run {run_id} at step {wandb_instance.step} but it "
+                    f"already has steps up to {last_step}; refusing to overwrite its history"
+                )
+            if resume_run is not None:
+                replay_marks = {
+                    k: int(v)
+                    for k, v in existing_summary.items()
+                    if isinstance(v, (int, float))
+                }
 
     # Extract run links from stderr
     captured_stderr = stderr_capture.getvalue()
@@ -727,7 +767,7 @@ def wandb(config, model=None, notes="", no_wandb=False, resume_wandb_run_id=None
 
     # Model Watcher
     wandb_instance.watch(model, log="all", log_freq=config["MODEL_WATCHER_FREQ_WANDB"])
-    return {"wandb": wandb_instance, "testtable": testtable}
+    return {"wandb": wandb_instance, "testtable": testtable, "wandb_replay_marks": replay_marks}
 
 
 def _define_wandb_metrics():

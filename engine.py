@@ -1861,7 +1861,8 @@ class Engine:
                             else:
                                 prefixed_metrics[key] = value
                         wandb_metrics = prefixed_metrics
-                    self.wandb.log(wandb_metrics)
+                    if not self._wandb_already_logged(wandb_metrics):
+                        self.wandb.log(wandb_metrics)
 
                 # Strategic memory cleanup - more aggressive for larger batches
                 self._strategic_memory_cleanup(
@@ -2015,7 +2016,7 @@ class Engine:
                         ] = value
                 final_epoch_metrics[f"Step/{epoch_label}"] = self.step["epoch"]
 
-            if self.wandb:
+            if self.wandb and not self._wandb_already_logged(final_epoch_metrics):
                 self.wandb.log(final_epoch_metrics)
             # MLCP: one point per epoch (step = epoch index), next to epoch/Loss.
             self.mlcp.log(
@@ -2628,6 +2629,14 @@ class Engine:
             f"training batch {self._resume_batch}",
             context="RESUME",
         )
+        marks = getattr(self, "wandb_replay_marks", None) or {}
+        if marks.get("Step/batch", 0) > self.step.get("Training_batch", 0):
+            self.logger.info(
+                f"W&B already has training steps up to {marks['Step/batch']} "
+                f"(checkpoint: {self.step.get('Training_batch', 0)}); the "
+                "replayed steps are not logged again",
+                context="RESUME",
+            )
 
         # Trackers: drop what was logged after this checkpoint (it is replayed).
         if self._is_main_process():
@@ -2714,10 +2723,35 @@ class Engine:
 
         # Update the wandb reference
         self.wandb = wandb_result.get("wandb")
+        self.wandb_replay_marks = wandb_result.get("wandb_replay_marks", {})
         self.logger.info(
             f"Re-initialized wandb with run ID: {self.resume_wandb_run_id}",
             context="RESUME",
         )
+
+    def _wandb_already_logged(self, payload=None, phase=None):
+        """True for W&B rows the resumed run logged before a crash.
+
+        W&B rewind is not available on this account, so after resuming from a
+        checkpoint older than the run's last logged step the replayed steps are
+        not logged again: the run keeps one point per step and no seam.
+        """
+        marks = getattr(self, "wandb_replay_marks", None)
+        if not marks:
+            return False
+        if payload is not None:
+            for key in ("Step/batch", "Step/valbatch"):
+                if key in payload and key in marks:
+                    return payload[key] <= marks[key]
+            # Epoch summaries: training and validation share the epoch index,
+            # so only an earlier epoch counts as already logged.
+            if "Step/epoch" in payload and "Step/epoch" in marks:
+                return payload["Step/epoch"] < marks["Step/epoch"]
+            return False
+        key = {"Training": "Step/batch", "Validation": "Step/valbatch"}.get(phase)
+        if key in marks:
+            return self.step.get(f"{phase}_batch", 0) <= marks[key]
+        return False
 
     def _log_memory_usage(self, context: str = ""):
         """Log current GPU memory usage for monitoring."""
@@ -2787,7 +2821,7 @@ class Engine:
                 step=getattr(self, "_log_step", None),
                 caption=caption,
             )
-        if self.wandb:
+        if self.wandb and not self._wandb_already_logged(phase=phase):
             engine_helpers.add_image_safely(
                 viz_dict,
                 key,
