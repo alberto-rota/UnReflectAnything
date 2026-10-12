@@ -25,7 +25,8 @@
 # Validation: RealHL/Surgical/{recall,removed,changed,pixels} from the model
 # run on the clean frames (the deployment case), images/Real_everyday panels.
 #
-# Warm start: lunar-surf-24 (r9) EMA.
+# Warm start: lunar-surf-24 (r9) EMA at epoch 5, batch 642 (scripts/export_ema_weights.py);
+# r9 stopped there and stays resumable.
 # Launch (shared GB10, 40 GB GPU cap):
 #   URA_UNIT=ura-train-r10 setsid nohup scripts/launch_capped.sh tmp/v2_r10/train.log \
 #     config/train_v2_r10.yaml > /dev/null 2>&1 < /dev/null &
@@ -37,6 +38,8 @@ parameters:
     value: "v2 r10: real (dataset) surgical highlights as detector positives + target-free holes; warm start lunar-surf-24"
   INIT_WEIGHTS:
     value: "$RESULTS_DIR/r9_init/r9_ema_weights.pt"
+  EPOCHS:
+    value: 4  # ~12 h on the shared GB10; raise on resume to extend
   REAL_HIGHLIGHTS:
     value:
       ENABLED: True
