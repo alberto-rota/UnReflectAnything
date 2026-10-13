@@ -1,0 +1,86 @@
+# Round 11a: detection of everyday real highlights (detector + radiance heads only).
+#
+# Problem (2026-10-13): r10 detects ~8% of SHIQ highlight pixels (precision
+# 0.77) and ~1% on PSD (scripts/eval_real_paired.py, tmp/real_paired/). The
+# fill works; detection does not. Cause: on everyday photos real highlights
+# were never positives, and the dim ones (below DATASET_HIGHLIGHT_THRESHOLD
+# 0.9: ~30% of SHIQ highlight pixels, ~75% on Hypersim val) were supervised
+# as "keep the photo" (scripts/label_bench.py).
+#
+# TEACHER_LABELS (engine.py; maps from scripts/precompute_teacher_maps.py):
+# Marigold-IID-Lighting v1-1 (Hypersim-trained, CreativeML OpenRAIL++-M; no
+# SHIQ / PSD in its training) at a low processing resolution, upsampled by
+# the loader. On everyday rows with a map:
+#   positive  teacher >= POS_THRESHOLD and luma >= POS_MIN_LUMA: soft detector
+#             target POS_TARGET, radiance lower bound (RADIANCE_FLOOR_SCALE of
+#             the teacher's excess), out of every "keep the photo" loss;
+#   unsure    teacher >= UNSURE_THRESHOLD (grown): no loss at all;
+#   clean     the rest, as before.
+# Thresholds chosen on Hypersim val (tmp/label_bench_lowres), SHIQ / PSD only
+# reported. Surgical rows keep r10's REAL_HIGHLIGHTS labels.
+#
+# Fainter rendered highlights: PBR_MATERIALS.EXPOSURE [0.1, 30] (r10 [0.2, 40]):
+# ~40% of lights stay below 1 (unclipped), ~19% below 0.3 (r10 ~30% / ~11%).
+#
+# Only the detector and radiance decoders train (every other LR 0, CORE_GAN
+# off), so the fill cannot regress and a step is cheaper. Short chunks on the
+# shared GPU: MAX_RUN_MINUTES stops with a resume point (engine.py); resume
+# with the same launch line + --resume-run <run name>.
+# Warm start: solar-sky-26 (r10) epoch-4 EMA (scripts/export_ema_weights.py).
+# Launch (shared GB10, 40 GB GPU cap):
+#   URA_UNIT=ura-train-r11a setsid nohup scripts/launch_capped.sh tmp/v2_r11a/train.log \
+#     config/train_v2_r11a.yaml > /dev/null 2>&1 < /dev/null &
+BASE_CONFIG: train_v2_r10.yaml
+
+parameters:
+  NOTES:
+    value: "v2 r11a: everyday real highlights from Marigold teacher labels (detector + radiance only); warm start solar-sky-26"
+  INIT_WEIGHTS:
+    value: "$RESULTS_DIR/r10_init/r10_ema_weights.pt"
+  EPOCHS:
+    value: 3
+  DATASET_SAMPLING:
+    value:
+      SAMPLES_PER_EPOCH: 1200  # 600 batches
+  MAX_RUN_MINUTES:
+    value: 100  # per launch; validation at an epoch end can add ~20 min
+  CHECKPOINT_EVERY_MINUTES:
+    value: 15
+  TEACHER_LABELS:
+    value:
+      ENABLED: True
+      MAPS_DIR: "$DATASET_DIR/TEACHER_MAPS/marigold_r384_s1"
+      ONLY_MAPPED: [COCO, ADE20K, PLACES365, SCANNET, DIV2K]
+      POS_THRESHOLD: 0.1
+      POS_MIN_LUMA: 0.75
+      POS_TARGET: 0.7
+      UNSURE_THRESHOLD: 0.1
+      UNSURE_GROW: 4
+      SUPERVISION_MARGIN: 6
+      RADIANCE_FLOOR_SCALE: 0.5
+      WEIGHT_RADIANCE: 1.0
+      HOLES: False
+  PBR_MATERIALS:
+    value:
+      EXPOSURE: [0.1, 30.0]
+  MODEL:
+    value:
+      DECODERS:
+        diffuse:
+          DECODER_LR: 0.0
+        highlight:
+          DECODER_LR: 1.0e-4
+        radiance:
+          DECODER_LR: 5.0e-5
+      TOKEN_INPAINTER:
+        TOKEN_INPAINTER_LR: 0.0
+      UNMIX:
+        CORE_GENERATOR:
+          LR: 0.0
+      PIXEL_REFINER:
+        LR: 0.0
+        CONTEXT_ATTENTION:
+          LR: 0.0
+  CORE_GAN:
+    value:
+      ENABLED: False

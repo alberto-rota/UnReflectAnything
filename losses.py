@@ -141,6 +141,7 @@ class UnReflectLoss(nn.Module):
         weight_dataset_hole_brightness: float = 0.0,  # Ring-relative bound in dataset holes
         weight_real_radiance: float = 0.0,  # Radiance floor on clipped real highlights
         real_radiance_floor: float = 0.1,
+        weight_teacher_radiance: float = 0.0,  # Radiance floor on teacher-labelled real highlights
         # Texture of the inpainted core (utilities/texture_losses.py).
         weight_texture_perceptual: float = 0.0,  # VGG feature distance to the clean core
         weight_texture_gram: float = 0.0,  # Gram (texture statistics) vs the clean core
@@ -205,6 +206,7 @@ class UnReflectLoss(nn.Module):
         self.dataset_hole_margin = float(dataset_hole_margin)
         self.weight_real_radiance = float(weight_real_radiance or 0.0)
         self.real_radiance_floor = float(real_radiance_floor)
+        self.weight_teacher_radiance = float(weight_teacher_radiance or 0.0)
         self.weight_texture_perceptual = float(weight_texture_perceptual or 0.0)
         self.weight_texture_gram = float(weight_texture_gram or 0.0)
         self.weight_texture_continuation = float(weight_texture_continuation or 0.0)
@@ -642,6 +644,7 @@ class UnReflectLoss(nn.Module):
             total
             + self.weight_dataset_hole_brightness * losses["DatasetHoleBrightness"]
             + self.weight_real_radiance * losses["RealRadiance"]
+            + self.weight_teacher_radiance * losses["TeacherRadiance"]
         )
         total = total + self.weight_texture_perceptual * losses["TexturePerceptual"]
         total = total + self.weight_texture_gram * losses["TextureGram"]
@@ -685,6 +688,7 @@ class UnReflectLoss(nn.Module):
             "DatasetHoleBrightness",
             "DatasetHoleFrac",
             "RealRadiance",
+            "TeacherRadiance",
             "TexturePerceptual",
             "TextureGram",
             "TextureContinuation",
@@ -761,6 +765,18 @@ class UnReflectLoss(nn.Module):
             if core.sum() > 0:
                 short = (self.real_radiance_floor - radiance.amax(1, keepdim=True)).relu()
                 losses["RealRadiance"] = (short * core).sum() / core.sum()
+        if "teacher_radiance_floor" in ground_truth and "radiance" in prediction:
+            # Teacher-labelled real highlight: the linear light it adds is
+            # only estimated, so the radiance is taught a lower bound (part of
+            # the teacher's excess), never an exact value.
+            floor = ground_truth["teacher_radiance_floor"].float()
+            radiance = prediction["radiance"].float()
+            if floor.shape[-2:] != radiance.shape[-2:]:
+                floor = F.interpolate(floor, size=radiance.shape[-2:], mode="nearest")
+            labelled = (floor > 0).float()
+            if labelled.sum() > 0:
+                short = (floor - radiance.amax(1, keepdim=True)).relu()
+                losses["TeacherRadiance"] = (short * labelled).sum() / labelled.sum()
         if "dataset_hole" in ground_truth and "diffuse" in prediction:
             hole = ground_truth["dataset_hole"].float()
             losses["DatasetHoleFrac"] = hole.mean().detach()

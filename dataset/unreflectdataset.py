@@ -109,9 +109,19 @@ class UnReflectAnything_Dataset(Dataset):
         coverage_cache: bool = True,
         # v2: name used by the domain-balanced sampler / logs
         dataset_name: Optional[str] = None,
+        # Precomputed teacher highlight maps (scripts/precompute_teacher_maps.py):
+        # <teacher_maps_dir>/<dataset_name>/<raw path relative to root_dir>.png,
+        # grayscale score, any resolution (upsampled here). Exposed per sample
+        # as 'teacher_highlight' [1, H, W] and 'teacher_valid' (False: no map).
+        teacher_maps_dir: Optional[str] = None,
+        # Keep only frames that have a teacher map (training on the mapped subset).
+        teacher_maps_only: bool = False,
     ):
         self.root_dir = os.path.expandvars(root_dir)
         self.dataset_name = dataset_name
+        self.teacher_maps_dir = (
+            os.path.expandvars(teacher_maps_dir) if teacher_maps_dir else None
+        )
         self.max_highlight_coverage = float(max_highlight_coverage)
         self.coverage_cache = bool(coverage_cache)
         self.rho_s = rho_s
@@ -182,6 +192,16 @@ class UnReflectAnything_Dataset(Dataset):
                 self.scene_pairs,
                 threshold=highlight_brightness_threshold,
                 max_coverage=self.max_highlight_coverage,
+            )
+
+        if teacher_maps_only and self.teacher_maps_dir is not None:
+            before = len(self.scene_pairs)
+            self.scene_pairs = [
+                pair for pair in self.scene_pairs
+                if os.path.exists(self.teacher_map_path(pair[0]))
+            ]
+            logger.info(
+                f"{dataset_name}: {len(self.scene_pairs)}/{before} frames have a teacher map"
             )
 
         # Limit to 32 samples if few_images is True
@@ -883,6 +903,24 @@ class UnReflectAnything_Dataset(Dataset):
             "diffuse": I_diff,
         }
 
+    def teacher_map_path(self, raw_path: str) -> str:
+        """Where scripts/precompute_teacher_maps.py writes this frame's map."""
+        rel = os.path.relpath(raw_path, self.root_dir)
+        return os.path.join(
+            self.teacher_maps_dir, str(self.dataset_name), os.path.splitext(rel)[0] + ".png"
+        )
+
+    def _load_teacher_map(self, raw_path: str, size) -> Tuple[torch.Tensor, bool]:
+        """[1, H, W] teacher score in [0, 1] at the raw frame's size, and whether it exists."""
+        path = self.teacher_map_path(raw_path)
+        img = cv2.imread(path, cv2.IMREAD_GRAYSCALE) if os.path.exists(path) else None
+        if img is None:
+            return torch.zeros(1, *size), False
+        t = torch.from_numpy(img.astype(np.float32) / 255.0)[None, None]
+        if tuple(t.shape[-2:]) != tuple(size):  # low-resolution maps
+            t = F.interpolate(t, size=tuple(size), mode="bilinear", align_corners=False)
+        return t[0].clamp(0, 1), True
+
     def _load_highlight(self, highlight_path: str) -> torch.Tensor:
         """
         Load grayscale highlight image as a 1xHxW tensor in [0, 1].
@@ -1129,6 +1167,10 @@ class UnReflectAnything_Dataset(Dataset):
         elif sample_highlight is None and self.load_highlight:
             sample["highlight"] = torch.zeros_like(sample["diffuse"])[0].unsqueeze(0)
             highlight_path = "None"
+        if self.teacher_maps_dir is not None:
+            teacher, teacher_valid = self._load_teacher_map(raw_path, sample["raw"].shape[-2:])
+            sample["teacher_highlight"] = teacher
+            sample["teacher_valid"] = torch.tensor(teacher_valid)
         original_raw_size = sample["raw"].shape
         # Optional highlight detection and cropping on full resolution
         if self.highlight_enabled and "raw" in sample:
@@ -1215,6 +1257,10 @@ class UnReflectAnything_Dataset(Dataset):
             if "highlight" in sample:
                 sample["highlight"] = self._resize_tensor(
                     sample["highlight"], self.target_size
+                )
+            if "teacher_highlight" in sample:
+                sample["teacher_highlight"] = self._resize_tensor(
+                    sample["teacher_highlight"], self.target_size
                 )
             if "highlight_masks" in sample:
                 sample["highlight_masks"] = F.interpolate(

@@ -1,7 +1,7 @@
 """Score a checkpoint on the real paired benchmarks (SHIQ, PSD): evaluation only.
 
     python scripts/eval_real_paired.py <config.yaml> <weights.pt> <out_dir> \\
-        [--ema] [--datasets SHIQ,PSD] [--n 0]
+        [--ema] [--datasets SHIQ,PSD] [--n 0] [--fill tokens|lama]
 
 Writes <out_dir>/metrics.csv (one row per dataset) and <out_dir>/<NAME>.jpg
 (input | output | ground truth | detector | highlight mask). Same code as the
@@ -25,8 +25,8 @@ import torch
 from PIL import Image
 
 from utilities import real_paired_eval
-from utilities.config import _load_config_yaml, create_model_from_config, load_and_process_config
-from utilities.model import load_warm_start
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from inference_model import load_inference_model
 
 p = argparse.ArgumentParser()
 p.add_argument("config")
@@ -36,33 +36,11 @@ p.add_argument("--ema", action="store_true", help="use the checkpoint's EMA weig
 p.add_argument("--datasets", default="SHIQ,PSD")
 p.add_argument("--n", type=int, default=0, help="pairs per dataset (0 = all)")
 p.add_argument("--panels", type=int, default=12)
+p.add_argument("--fill", default="tokens", choices=["tokens", "lama"], help="lost-region fill at inference")
+p.add_argument("--fill-threshold", type=float, default=0.5, help="--fill lama: inpaint weight the generator fills")
 a = p.parse_args()
 
-params = _load_config_yaml(Path(a.config).resolve())["parameters"]
-flat = {k: v.get("value") for k, v in params.items() if v is not None}
-flat.update(NO_WANDB=True, MLCP_ENABLED=False, INIT_WEIGHTS=None)
-cfg = load_and_process_config(config_path=a.config, config=flat)
-model = create_model_from_config(cfg, "cuda").eval()
-state = torch.load(a.weights, map_location="cpu", mmap=True, weights_only=False)
-weights = state.get("model_state_dict", state)
-if a.ema:
-    weights = {**weights, **state["ema_state_dict"]["shadow"]}
-load_warm_start(model, weights)
-del state, weights
-
-flags = {
-    "inpaint_mask_threshold": cfg.INPAINT_MASK_THRESHOLD,
-    "inpaint_mask_dilation": cfg.INPAINT_MASK_DILATION,
-    "inpaint_feed_raw_mask": cfg.get("INPAINT_FEED_RAW_MASK", False),
-    "inpaint_soft_composite": bool(cfg.get("INPAINT_SOFT_COMPOSITE", False)),
-    "inpaint_composite_feather": int(cfg.get("INPAINT_COMPOSITE_FEATHER", 0) or 0),
-}
-
-
-def forward(rgb):
-    with torch.autocast("cuda", dtype=torch.bfloat16):
-        return model({"rgb": rgb, **flags})
-
+model, cfg, forward = load_inference_model(a.config, a.weights, a.ema, fill=a.fill, fill_threshold=a.fill_threshold)
 
 os.makedirs(a.out, exist_ok=True)
 rows = []

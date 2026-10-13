@@ -353,6 +353,11 @@ class Engine:
             real_radiance_floor=float(
                 (self.config.get("REAL_HIGHLIGHTS", {}) or {}).get("RADIANCE_FLOOR", 0.1)
             ),
+            weight_teacher_radiance=float(
+                (self.config.get("TEACHER_LABELS", {}) or {}).get("WEIGHT_RADIANCE", 0.0)
+                if (self.config.get("TEACHER_LABELS", {}) or {}).get("ENABLED", False)
+                else 0.0
+            ),
             weight_texture_perceptual=float(
                 self.config.get("WEIGHT_TEXTURE_PERCEPTUAL", 0.0) or 0.0
             ),
@@ -428,6 +433,9 @@ class Engine:
         self._stop_signal = False
         self.interrupted = False
         self._last_checkpoint_time = time.time()
+        # MAX_RUN_MINUTES: stop like SIGTERM (resume point, clean exit) after
+        # this much training wall time, so a shared GPU gets short chunks.
+        self._run_started = time.time()
         self._resume_batch, self._resume_epoch_losses = 0, []
         # Domain-balanced sampler (single-GPU / DP path; the DDP path builds it in
         # utilities.engine_initializers.dataloaders as `training_sampler`).
@@ -593,6 +601,9 @@ class Engine:
         self._stop_signal = False
         self.interrupted = False
         self._last_checkpoint_time = time.time()
+        # MAX_RUN_MINUTES: stop like SIGTERM (resume point, clean exit) after
+        # this much training wall time, so a shared GPU gets short chunks.
+        self._run_started = time.time()
 
         def _request_stop(signum, frame):
             self._stop_signal = True
@@ -1498,6 +1509,83 @@ class Engine:
                         patch_size=self._unwrap_model().patch_size,
                     )
 
+                ### TEACHER LABELS: everyday photos' own highlights from an
+                # off-the-shelf intrinsic decomposition (Marigold residual,
+                # precomputed: scripts/precompute_teacher_maps.py). Bright
+                # pixels the teacher scores high become soft detector
+                # positives; anything it scores at all leaves the "keep the
+                # photo" losses (unsure), so dim real highlights are no longer
+                # taught as clean. Training only; not surgical or paired rows.
+                teacher_positive = None
+                teacher_radiance_floor = None
+                teacher_fractions = {}
+                teacher_cfg = self.config.get("TEACHER_LABELS", {}) or {}
+                if (
+                    is_training
+                    and teacher_cfg.get("ENABLED", False)
+                    and "teacher_highlight" in sample
+                ):
+                    rows = sample["teacher_valid"].to(self.device).bool().view(-1, 1, 1, 1)
+                    if "surgical" in sample:
+                        rows = rows & ~sample["surgical"].to(self.device).bool().view(-1, 1, 1, 1)
+                    if paired_rows is not None:
+                        rows = rows & ~paired_rows.bool()
+                    score = sample["teacher_highlight"].to(self.device, non_blocking=True)
+                    luma = (
+                        clean_rgb * clean_rgb.new_tensor([0.299, 0.587, 0.114]).view(1, 3, 1, 1)
+                    ).sum(1, keepdim=True)
+                    teacher_positive = (
+                        (score >= float(teacher_cfg.get("POS_THRESHOLD", 0.1)))
+                        & (luma >= float(teacher_cfg.get("POS_MIN_LUMA", 0.75)))
+                        & rows
+                    )
+                    grow = int(teacher_cfg.get("UNSURE_GROW", 4))
+                    teacher_unsure = (
+                        F.max_pool2d(
+                            (score >= float(teacher_cfg.get("UNSURE_THRESHOLD", 0.1))).float(),
+                            2 * grow + 1, 1, grow,
+                        ) > 0
+                    ) & rows
+                    # Radiance lower bound at positives: FLOOR_SCALE of the
+                    # linear light the teacher's sRGB excess implies.
+                    floor_scale = float(teacher_cfg.get("RADIANCE_FLOOR_SCALE", 0.5))
+                    peak = clean_rgb.amax(1, keepdim=True)
+                    excess = (
+                        srgb_to_linear(peak) - srgb_to_linear((peak - score).clamp_min(0))
+                    ).clamp_min(0)
+                    teacher_radiance_floor = floor_scale * excess * teacher_positive.float()
+                    # Soft target: a teacher positive is less certain than a
+                    # rendered or paired one, still well above the threshold.
+                    highlight_target = torch.maximum(
+                        highlight_target,
+                        teacher_positive.to(highlight_target.dtype)
+                        * float(teacher_cfg.get("POS_TARGET", 0.7)),
+                    )
+                    margin = int(teacher_cfg.get("SUPERVISION_MARGIN", 6))
+                    untrusted = teacher_unsure | (
+                        F.max_pool2d(teacher_positive.float(), 2 * margin + 1, 1, margin) > 0
+                    )
+                    pixel_supervision_mask = pixel_supervision_mask * (
+                        ~untrusted
+                    ).to(pixel_supervision_mask.dtype)
+                    if teacher_cfg.get("HOLES", False):
+                        pixel_inpaint_mask = pixel_inpaint_mask | teacher_positive
+                        dataset_hole = (
+                            teacher_positive
+                            if dataset_hole is None
+                            else dataset_hole | teacher_positive
+                        )
+                    patch_inpaint_mask, patch_supervision_mask = patch_masks(
+                        pixel_inpaint_mask,
+                        pixel_supervision_mask,
+                        patch_size=self._unwrap_model().patch_size,
+                    )
+                    teacher_fractions = {
+                        "Masks/teacher_positive_fraction": float(teacher_positive.float().mean()),
+                        "Masks/teacher_unsure_fraction": float(teacher_unsure.float().mean()),
+                        "Masks/teacher_rows": float(rows.float().mean()),
+                    }
+
                 ### UNMIX targets: the linear radiance the renderer added, and
                 # the region where the clean image differs at all from the
                 # input (the full falloff, not only the thresholded hole).
@@ -1541,10 +1629,18 @@ class Engine:
                     gt_decomposition["dataset_hole"] = dataset_hole
                 if real_highlight is not None:
                     gt_decomposition["real_highlight"] = real_highlight
-                    # The detector learns them although no pixel target exists.
-                    gt_decomposition["highlight_valid"] = (
-                        pixel_supervision_mask.bool() | real_highlight
-                    )
+                if teacher_radiance_floor is not None:
+                    gt_decomposition["teacher_radiance_floor"] = teacher_radiance_floor
+                # The detector learns real and teacher positives although no
+                # pixel target exists for them.
+                for positive in (real_highlight, teacher_positive):
+                    if positive is not None:
+                        gt_decomposition["highlight_valid"] = (
+                            gt_decomposition.get(
+                                "highlight_valid", pixel_supervision_mask.bool()
+                            )
+                            | positive
+                        )
                 surgical_rows = (
                     sample["surgical"].to(self.device).bool().view(-1)
                     if "surgical" in sample
@@ -1762,6 +1858,7 @@ class Engine:
                     # Bright photo pixels on matte materials supervised as clean.
                     "Masks/matte_negative_fraction": float(matte_negative_fraction),
                     "Masks/dim_unsure_fraction": float(unsure_fraction),
+                    **teacher_fractions,
                     "HyperParameters/LR": self.optimizer.param_groups[0]["lr"],
                     "HyperParameters/HighlightCurriculum": curriculum_progress(
                         self.config, self.step["epoch"]
@@ -2003,6 +2100,18 @@ class Engine:
                     # Resume points: on SIGTERM/SIGINT, an MLCP stop, and every
                     # CHECKPOINT_EVERY_MINUTES (a SIGKILL loses at most that).
                     every = float(self.config.get("CHECKPOINT_EVERY_MINUTES", 0) or 0)
+                    budget = float(self.config.get("MAX_RUN_MINUTES", 0) or 0)
+                    if (
+                        budget > 0
+                        and time.time() - self._run_started >= budget * 60
+                        and (batch_idx + 1) % self.gradient_accumulation_steps == 0
+                    ):
+                        if not self._stop_signal:
+                            self.logger.info(
+                                f"MAX_RUN_MINUTES ({budget:g}) reached: saving a resume point and stopping",
+                                context="SAVE",
+                            )
+                        self._stop_signal = True
                     stop = self._stop_signal or getattr(self, "_mlcp_stop_requested", False)
                     due = (
                         every > 0

@@ -147,3 +147,34 @@ def test_smooth_feather_has_no_step_at_core_edge():
     row = Model._unmix_lost(owner, highlighted, radiance)[0, 0, 32]
     assert (row[1:] - row[:-1]).abs().max() < 0.2
     assert row[32] == 1 and row[0] == 0
+
+
+def test_lama_fill_mode_fills_the_whole_lost_region_with_the_generator():
+    from core_generator import CoreGenerator
+    from models import UnReflect_Model_TokenInpainter as Model
+
+    class Constant(torch.nn.Module):  # stand-in generator: paints 0.25 everywhere
+        def forward(self, x):
+            return torch.full_like(x[:, :3], 0.25)
+
+    core = CoreGenerator(threshold=0.95, grow=0, min_core=1)
+    core.generator = Constant()
+    owner = types.SimpleNamespace(
+        unmix_cfg={"enabled": True}, pixel_refiner=None, core_generator=core,
+        _core_threshold=0.95, fill_mode="tokens",
+    )
+    owner._unmix_lost = lambda *a: Model._unmix_lost(owner, *a)
+    Model.set_fill_mode(owner, "lama", threshold=0.5)
+    assert owner.fill_mode == "lama" and core.threshold == 0.5
+    clean = torch.full((1, 3, 32, 32), 0.4)
+    radiance = torch.zeros(1, 3, 32, 32)
+    radiance[..., 8:24, 8:24] = 5.0  # clips: the surface under it is lost
+    highlighted, _, _, _ = compose_sensor(clean, radiance, torch.zeros(1, 3, 32, 32))
+    out = Model._unmix_composite(owner, highlighted, None, radiance, torch.ones(1, 1, 2, 2))
+    assert "diffuse_inpainted" not in out
+    lost = out["inpaint_weight"] >= 0.5
+    assert lost.any()
+    assert torch.allclose(out["diffuse"][lost.expand(-1, 3, -1, -1)], torch.tensor(0.25))
+    assert torch.allclose(out["diffuse"][..., :4, :4], clean[..., :4, :4], atol=1e-4)
+    Model.set_fill_mode(owner, "tokens")
+    assert core.threshold == 0.95

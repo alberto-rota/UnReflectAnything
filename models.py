@@ -1575,6 +1575,10 @@ class UnReflect_Model_TokenInpainter(UnReflect_Model):
             from core_generator import CoreGenerator
 
             self.core_generator = CoreGenerator(**core_cfg)
+        self.fill_mode = "tokens"
+        self._core_threshold = (
+            self.core_generator.threshold if self.core_generator is not None else None
+        )
         self.detach_inpainted_tokens_for_decoder = bool(
             detach_inpainted_tokens_for_decoder
         )
@@ -1816,6 +1820,24 @@ class UnReflect_Model_TokenInpainter(UnReflect_Model):
         tokens_list = self.dinov3(rgb_in)["selected_hidden_states"]
         return tokens_list
 
+    def set_fill_mode(self, mode: str = "tokens", threshold: float = 0.5):
+        """How the lost region is filled at inference.
+
+        "tokens": token inpainter + diffuse decoder, the generator only on the
+        clipped core (training recipe). "lama": no token completion and no
+        diffuse decoder; the core generator fills every pixel whose inpaint
+        weight reaches ``threshold`` (the subtractive unmix stays as is).
+        """
+        if mode not in ("tokens", "lama"):
+            raise ValueError(f"unknown fill mode {mode!r}")
+        if mode == "lama" and self.core_generator is None:
+            raise ValueError("fill mode 'lama' needs UNMIX.CORE_GENERATOR")
+        self.fill_mode = mode
+        if self.core_generator is not None:
+            self.core_generator.threshold = (
+                float(threshold) if mode == "lama" else self._core_threshold
+            )
+
     def _unmix_composite(self, x, inpainted, radiance, patch_mask):
         """Blend a subtractive highlight removal with the token-inpainted repair.
 
@@ -1835,7 +1857,7 @@ class UnReflect_Model_TokenInpainter(UnReflect_Model):
             Dict with the composite ``diffuse`` and its parts.
         """
         cfg = self.unmix_cfg
-        size = inpainted.shape[-2:]
+        size = (inpainted if inpainted is not None else radiance).shape[-2:]
         if x.shape[-2:] != size:
             x = F.interpolate(x, size=size, mode="bilinear", align_corners=False)
         if radiance.shape[-2:] != size:
@@ -1857,6 +1879,13 @@ class UnReflect_Model_TokenInpainter(UnReflect_Model):
             k = 2 * patch_feather + 1
             replaced = F.avg_pool2d(replaced, k, 1, patch_feather, count_include_pad=False)
         weight = lost * replaced  # [B, 1, H, W] in [0, 1]
+
+        if inpainted is None:  # FILL "lama": the generator fills the lost region alone
+            result = {"diffuse_unmixed": unmixed, "inpaint_weight": weight, "diffuse": unmixed}
+            if self.core_generator is not None:
+                result["diffuse_pre_core"] = unmixed
+                result.update(self.core_generator(unmixed, weight))
+            return result
 
         result = {
             "diffuse_unmixed": unmixed,
@@ -2104,7 +2133,10 @@ class UnReflect_Model_TokenInpainter(UnReflect_Model):
             model_input_dict.get("inpaint_feed_raw_mask", False)
         )
         inpainted_tokens = []
-        for n, T in enumerate(context_tokens):  # (B,N,C)
+        # FILL "lama": the generator fills the whole lost region in pixel
+        # space; no token completion, no diffuse decoder (set_fill_mode).
+        lama_fill = self.fill_mode == "lama" and self.unmix_cfg.get("enabled", False)
+        for n, T in enumerate([] if lama_fill else context_tokens):  # (B,N,C)
             if feed_raw_mask:
                 inpaint_arg = gate_patch if is_soft_mask else patch_inpaint_mask
             elif is_soft_mask:
@@ -2139,14 +2171,14 @@ class UnReflect_Model_TokenInpainter(UnReflect_Model):
             else completed_tokens
         )
         for name, dec in self.decoders.items():
-            if name in ("highlight", "radiance"):
+            if name in ("highlight", "radiance") or lama_fill:
                 continue
             outputs[name] = dec(decoder_input_tokens)
 
-        if self.unmix_cfg.get("enabled", False) and "diffuse" in outputs:
+        if self.unmix_cfg.get("enabled", False) and ("diffuse" in outputs or lama_fill):
             outputs.update(
                 self._unmix_composite(
-                    x, outputs["diffuse"], outputs["radiance"], outputs["patch_mask"]
+                    x, outputs.get("diffuse"), outputs["radiance"], outputs["patch_mask"]
                 )
             )
         elif self.pixel_refiner is not None and "diffuse" in outputs:

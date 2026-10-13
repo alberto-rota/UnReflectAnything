@@ -672,6 +672,14 @@ def create_datasets_from_config(
                 ),
                 "dataset_name": dataset_name,
             }
+            # Teacher highlight maps (TEACHER_LABELS): every dataset gets the
+            # key so mixed batches collate; frames without a map are invalid.
+            teacher_cfg = global_config.get("TEACHER_LABELS", {}) or {}
+            teacher_train = {}
+            if teacher_cfg.get("ENABLED", False):
+                dataset_params["teacher_maps_dir"] = teacher_cfg.get("MAPS_DIR")
+                if dataset_name in (teacher_cfg.get("ONLY_MAPPED") or []):
+                    teacher_train["teacher_maps_only"] = True
 
             # v2: train-only augmentation. Global AUGMENT block, per-dataset
             # AUGMENT override (a dict, or False to disable for this dataset).
@@ -728,7 +736,7 @@ def create_datasets_from_config(
                     "highlight_enable": True,
                     "transform": train_augment,
                 }
-                train_dataset = dataset_class(include=train_scenes, **dataset_params)
+                train_dataset = dataset_class(include=train_scenes, **dataset_params, **teacher_train)
                 if len(train_dataset) > 0:
                     train_datasets.append(train_dataset)
                     logger.info(
@@ -744,7 +752,7 @@ def create_datasets_from_config(
                 )
                 train_dataset = dataset_class(
                     exclude=exclude_scenes,
-                    **{**dataset_params, "transform": train_augment},
+                    **{**dataset_params, "transform": train_augment, **teacher_train},
                 )
                 if len(train_dataset) > 0:
                     train_datasets.append(train_dataset)

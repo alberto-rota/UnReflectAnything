@@ -75,7 +75,10 @@ def windows(length: int, size: int, min_overlap: float = 0.25) -> List[int]:
 
 
 def tiled(
-    forward: Callable[[torch.Tensor], Dict[str, torch.Tensor]], x: torch.Tensor, size: int
+    forward: Callable[[torch.Tensor], Dict[str, torch.Tensor]],
+    x: torch.Tensor,
+    size: int,
+    keys: Tuple[str, ...] = ("diffuse", "highlight"),
 ) -> Dict[str, torch.Tensor]:
     """``forward`` on a [1, 3, h, w] image whose short side is ``size``.
 
@@ -94,7 +97,7 @@ def tiled(
             tent = (ramp.view(-1, 1) if h > size else torch.ones(size, 1, device=x.device)) * (
                 ramp.view(1, -1) if w > size else torch.ones(1, size, device=x.device)
             )
-            for key in ("diffuse", "highlight"):
+            for key in keys:
                 t = out[key].float()
                 if key not in acc:
                     acc[key] = torch.zeros(1, t.shape[1], h, w, device=x.device)

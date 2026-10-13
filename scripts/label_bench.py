@@ -118,7 +118,7 @@ def main():
     p.add_argument("out")
     p.add_argument("--n", type=int, default=300)
     p.add_argument("--teachers", default="", help="dirs holding <SET>/<stem>.png soft maps")
-    p.add_argument("--teacher-thresholds", default="0.05,0.1,0.2")
+    p.add_argument("--teacher-thresholds", default="0.05,0.1,0.2,0.3")
     a = p.parse_args()
     dev = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     prior = MaterialPrior().to(dev).eval()
@@ -129,17 +129,23 @@ def main():
         for item in items:
             rgb, mask = load(item, size, dev)
             gloss = gloss_probability(prior(rgb))
-            for k, excl in exclusion_rules(rgb, gloss).items():
-                c = counts(excl, mask)
-                acc.setdefault(("exclude", k), []).append(c)
+            rules = exclusion_rules(rgb, gloss)
             labels = positive_labellers(rgb, gloss)
             stem = Path(item[0]).stem
+            luma = (rgb * LUMA.to(rgb)).sum(1, keepdim=True)
             for t in teachers:
                 path = Path(t) / name / f"{stem}.png"
                 if path.exists():
+                    # Low-resolution maps are upsampled, as training will.
                     m = F.interpolate(rpe._read(str(path), "L")[None].to(dev), size=rgb.shape[-2:], mode="bilinear")
+                    tn = Path(t).name
                     for th in map(float, a.teacher_thresholds.split(",")):
-                        labels[f"{Path(t).name}>{th}"] = m >= th
+                        labels[f"{tn}>{th}"] = m >= th
+                        labels[f"{tn}>{th}&lum0.75"] = (m >= th) & (luma >= 0.75)
+                        for px in (0, 4):  # teacher "unsure" on top of today's exclusion
+                            rules[f"{tn}>{th}_grow{px}"] = rules["current+matte"] | grow(m >= th, px)
+            for k, excl in rules.items():
+                acc.setdefault(("exclude", k), []).append(counts(excl, mask))
             for k, lab in labels.items():
                 acc.setdefault(("positive", k), []).append(counts(lab, mask))
         for (kind, k), cs in acc.items():

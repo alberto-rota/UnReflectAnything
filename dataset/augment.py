@@ -38,6 +38,7 @@ _RGB_KEYS = ("raw", "diffuse", "rgb")
 _GEOM_ONLY_KEYS = (
     "specular",
     "highlight",
+    "teacher_highlight",
     "highlight_masks",
     "I0",
     "I45",
