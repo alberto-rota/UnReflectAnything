@@ -56,3 +56,18 @@ def test_eval_only_datasets_are_refused_for_training():
 
     assert DATASET_DEFAULTS["SHIQ"]["EVAL_ONLY"] and DATASET_DEFAULTS["PSD"]["EVAL_ONLY"]
     assert "EVAL_ONLY" in DATASET_DEFAULTS["PSD"]["ROOT_DIR"]
+
+
+def test_dim_highlight_band_marks_dim_spots_on_glossy_material_only():
+    from utilities.real_highlights import dim_highlight_band
+
+    rgb = torch.full((2, 3, 64, 64), 0.3)
+    rgb[:, :, 30:34, 30:34] = 0.6  # a dim highlight: well below the 0.9 threshold
+    gloss = torch.ones(2, 1, 64, 64)
+    gloss[1] = 0.0  # second image: a matte material
+    band = dim_highlight_band(rgb, gloss, dict(SPOT_CONTRAST=0.08, MIN_GLOSS=0.3, GROW=2))
+    assert band[0, 0, 32, 32] and not band[1].any()
+    assert not band[0, 0, 5, 5]  # flat surroundings stay supervised
+    rgb[:, 0, 30:34, 30:34] = 0.9  # a red spot is not whiter than its surroundings
+    whiter = dim_highlight_band(rgb, gloss, dict(SPOT_CONTRAST=0.08, MIN_GLOSS=0.3, WHITER=True))
+    assert not whiter[0, 0, 32, 32]

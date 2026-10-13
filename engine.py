@@ -29,7 +29,11 @@ from utilities.masking import (
     patch_masks,
 )
 from utilities.specular_rendering import srgb_to_linear
-from utilities.real_highlights import real_highlight_labels, real_highlight_scores
+from utilities.real_highlights import (
+    dim_highlight_band,
+    real_highlight_labels,
+    real_highlight_scores,
+)
 from highlight_render import HighlightRender
 from utilities.ablation import Ablation
 from utilities import engine_helpers
@@ -1332,6 +1336,28 @@ class Engine:
                 # remain excluded from teacher losses; legacy recipes can opt
                 # into also opening holes there.
                 clean_rgb = sample["diffuse"].to(self.device, non_blocking=True)
+                # A real highlight dimmer than DATASET_HIGHLIGHT_THRESHOLD was
+                # supervised as clean (most of them on everyday objects). Leave
+                # bright spots on glossy materials unsupervised instead.
+                # Training only, everyday rows only (utilities/real_highlights.py).
+                unsure_cfg = self.config.get("DATASET_HIGHLIGHT_UNSURE", {}) or {}
+                unsure_fraction = 0.0
+                if (
+                    is_training
+                    and unsure_cfg.get("ENABLED", False)
+                    and "gloss_prior" in highlight_result
+                ):
+                    band = dim_highlight_band(
+                        clean_rgb, highlight_result["gloss_prior"], unsure_cfg
+                    )
+                    if "surgical" in sample:
+                        band &= ~sample["surgical"].to(self.device).bool().view(-1, 1, 1, 1)
+                    if paired_rows is not None:
+                        band &= ~paired_rows.bool()
+                    unsure_fraction = (band & pixel_supervision_mask.bool()).float().mean()
+                    pixel_supervision_mask = (
+                        pixel_supervision_mask.bool() & ~band
+                    ).to(pixel_supervision_mask.dtype)
                 highlighted_rgb = highlight_result["rgb_highlighted"]
                 inpaint_threshold = float(
                     self.config.get("INPAINT_MASK_THRESHOLD", 0.2)
@@ -1735,6 +1761,7 @@ class Engine:
                     .item(),
                     # Bright photo pixels on matte materials supervised as clean.
                     "Masks/matte_negative_fraction": float(matte_negative_fraction),
+                    "Masks/dim_unsure_fraction": float(unsure_fraction),
                     "HyperParameters/LR": self.optimizer.param_groups[0]["lr"],
                     "HyperParameters/HighlightCurriculum": curriculum_progress(
                         self.config, self.step["epoch"]

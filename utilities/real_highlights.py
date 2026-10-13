@@ -144,3 +144,38 @@ def real_highlight_scores(
         / outside.sum().clamp_min(1),
         "pixels": positive.float().mean(),
     }
+
+
+def dim_highlight_band(rgb: torch.Tensor, gloss: torch.Tensor, cfg: dict) -> torch.Tensor:
+    """Pixels that may be a real highlight too dim for DATASET_HIGHLIGHT_THRESHOLD.
+
+    Training leaves photo pixels brighter than the threshold unsupervised and
+    supervises everything else as clean, which teaches the detector that a
+    real highlight below it (most of them on everyday objects: about half of
+    SHIQ's highlight pixels, nearly all of PSD's) is not one. This band marks
+    the likely ones so they get no label either: a spot brighter than its
+    surroundings (white top-hat >= SPOT_CONTRAST over SPOT_SIZE px) on a
+    material that can shine (gloss prior >= MIN_GLOSS), optionally WHITER
+    than its neighbourhood (a highlight desaturates the surface colour).
+
+    Args:
+        rgb: [B, 3, H, W] photo in [0, 1]. gloss: [B, 1, H, W] gloss prior.
+        cfg: ``DATASET_HIGHLIGHT_UNSURE`` options.
+
+    Returns:
+        [B, 1, H, W] bool, grown by GROW px.
+    """
+    rgb = rgb.float().clamp(0, 1)
+    luma = _luma(rgb)
+    k = int(cfg.get("SPOT_SIZE", 31)) | 1
+    opened = F.max_pool2d(-F.max_pool2d(-luma, k, 1, k // 2), k, 1, k // 2)
+    band = (luma - opened) >= float(cfg.get("SPOT_CONTRAST", 0.08))
+    g = gloss.float()
+    if g.shape[-2:] != rgb.shape[-2:]:
+        g = F.interpolate(g, size=rgb.shape[-2:], mode="bilinear", align_corners=False)
+    band = band & (g >= float(cfg.get("MIN_GLOSS", 0.0)))
+    if bool(cfg.get("WHITER", False)):
+        peak = rgb.amax(1, keepdim=True)
+        chroma = (peak - rgb.amin(1, keepdim=True)) / peak.clamp_min(1e-3)
+        band = band & (chroma <= _box(chroma, k) - float(cfg.get("WHITER_MARGIN", 0.02)))
+    return _grow(band, int(cfg.get("GROW", 4)))
