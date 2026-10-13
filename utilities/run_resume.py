@@ -87,8 +87,15 @@ def validate_run_for_resume(run_dir: str) -> Tuple[bool, str, Optional[Dict[str,
     # Check for checkpoints
     checkpoint_files = glob.glob(os.path.join(models_dir, "checkpoint_epoch_*.pt"))
     best_model_path = os.path.join(models_dir, "full_model_weights.pt")
+    # A run stopped before its first epoch ended has only the mid-epoch
+    # resume point (utilities/train_state.py), which is enough to resume.
+    last_path = os.path.join(models_dir, "last.pt")
 
-    if not checkpoint_files and not os.path.exists(best_model_path):
+    if (
+        not checkpoint_files
+        and not os.path.exists(best_model_path)
+        and not os.path.exists(last_path)
+    ):
         return False, "No checkpoints found in models directory", None
 
     # Find the latest checkpoint
@@ -125,6 +132,15 @@ def validate_run_for_resume(run_dir: str) -> Tuple[bool, str, Optional[Dict[str,
                 best_model_path, map_location="cpu", weights_only=False
             )
             latest_epoch = checkpoint.get("epoch", 0)
+        except Exception:
+            latest_epoch = 0
+
+    if latest_checkpoint is None and os.path.exists(last_path):
+        latest_checkpoint = last_path
+        try:
+            latest_epoch = int(
+                torch.load(last_path, map_location="cpu", mmap=True, weights_only=False).get("epoch", 0)
+            )
         except Exception:
             latest_epoch = 0
 
