@@ -116,3 +116,20 @@ def test_wandb_replay_guard_skips_steps_logged_before_a_crash():
     assert logged(phase="Training") and not logged(phase="Validation")
     eng.wandb_replay_marks = {}
     assert not logged(payload={"Step/batch": 1}) and not logged(phase="Training")
+
+
+def test_validation_panels_gather_into_one_wandb_gallery_per_group():
+    from engine import Engine
+
+    eng = Engine.__new__(Engine)
+    key = lambda k, phase="Validation", t=None: Engine._wandb_gallery_key(eng, k, phase, t)  # noqa: E731
+    assert key("images/Surgical_synthetic/03") == "Validation/images/Surgical_synthetic"
+    assert key("images/Comparison_panel/020", "Test", 2) == "Test/test_idx_2/images/Comparison_panel"
+    assert key("images/Comparison_panel/020", "Training") is None
+    assert key("images/Comparison_panel") is None and key("images/GT_Diffuse/01") is None
+    eng._wandb_galleries = {
+        "Validation/images/Surgical_real": [("01", "b"), ("00", "a")],
+        "Test/test_idx_0/images/Core_zoom": [("000", "c")],
+    }
+    assert Engine._pop_wandb_galleries(eng, "Validation") == {"Validation/images/Surgical_real": ["a", "b"]}
+    assert list(eng._wandb_galleries) == ["Test/test_idx_0/images/Core_zoom"]

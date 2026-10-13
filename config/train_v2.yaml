@@ -71,13 +71,7 @@ parameters:
   DATASETS:
     value:
     
-      PSD:
-        TRAIN_SCENES: "PSD_Train"  # Training scene name (string or list)
-        VAL_SCENES: "PSD_Val"  # Validation scene name (string or list)
-        TARGET_SIZE: [896,896]  # Target image size [height, width]
-        RESIZE_MODE: "resize+crop"  # Image resizing mode
-        SAMPLE_EVERY_N: 1  # Load every Nth frame (1 = all frames)
-        LOAD_RGB_ONLY: True  # Ignore polarization data if True
+      # PSD and SHIQ are evaluation-only (REAL_PAIRED_EVAL), never listed here.
 
       SCARED:
         VAL_SCENES: ["v22","v23","v24","v25","v26","v27","v28","v29","v30","v31","v32","v33","v34"]  # Validation scene names
@@ -167,6 +161,14 @@ parameters:
         LOAD_RGB_ONLY: True
   FEW_IMAGES_ALL_DATASETS:
     value: False  # If True, override all datasets' FEW_IMAGES to True (for quick debugging across all datasets)
+  REAL_PAIRED_EVAL:  # real photos with a highlight-free target; EVALUATION ONLY, never training
+    value:          # (utilities/real_paired_eval.py; scripts/prepare_eval_only.py unpacks them)
+      ENABLED: True   # every validation epoch, EMA weights: Validation/epoch/RealPaired/<NAME>/*
+      PANELS: 6       # Validation/images/Real_<NAME>: input | output | target | detector | mask
+      SEED: 0         # fixed subset: the same pairs every epoch and every run
+      DATASETS:
+        SHIQ: {N: 200, SIZE: 448}   # 1000 test quadruples, 200x200, highlight masks included
+        PSD: {N: 200, SIZE: 896, MASK_THRESHOLD: 0.1}  # 893 PSD_val pairs, 768x512, mask = rgb - target > 0.1
   DATASET_SAMPLING:
     value:
       MODE: "balanced"  # "concat" (v1: largest dataset dominates) | "balanced" (per-dataset weights below)
@@ -179,13 +181,12 @@ parameters:
         PLACES365: 2.0
         ADE20K: 1.5
         DIV2K: 1.0
-        # Indoor / object scans, synthetic renders and the PSD paired set.
+        # Indoor / object scans and synthetic renders.
         SCANNET: 1.5
         SUNRGBD: 1.0
         SCRREAM: 1.0
         HOUSECAT6D: 0.75
         CROMO: 0.5
-        PSD: 1.0
         # Scene-disjoint synthetic indoor renders.
         HYPERSIM: 1.5
         # Surgical / endoscopic: ~15% (one domain among many)

@@ -2050,6 +2050,9 @@ class Engine:
                 f"{phase} epoch {self.step['epoch'] + 1}: average loss={avg_loss:.6f}"
             )
 
+        # Real paired benchmarks (SHIQ / PSD, evaluation only): epoch metrics only.
+        paired = self._real_paired_metrics() if phase == "Validation" else {}
+
         # Epoch means to wandb and MLCP (rank 0 only when DDP)
         if self._is_main_process() and (self.wandb or self.mlcp.run is not None):
             # For Test phase, filter using the stable column 'Step/test_idx'.
@@ -2088,10 +2091,14 @@ class Engine:
                         final_epoch_metrics[
                             key.replace(phase, f"{phase}/{epoch_label}")
                         ] = value
+                final_epoch_metrics.update(
+                    {f"{phase}/{epoch_label}/{k}": v for k, v in paired.items()}
+                )
                 final_epoch_metrics[f"Step/{epoch_label}"] = self.step["epoch"]
 
+            galleries = self._pop_wandb_galleries(phase)
             if self.wandb and not self._wandb_already_logged(final_epoch_metrics):
-                self.wandb.log(final_epoch_metrics)
+                self.wandb.log({**final_epoch_metrics, **galleries})
             # MLCP: one point per epoch (step = epoch index), next to epoch/Loss.
             self.mlcp.log(
                 {
@@ -2256,6 +2263,79 @@ class Engine:
             metrics.update({f"RealHL/{name}/{k}": float(v) for k, v in scores.items()})
         self._log_real_panels(phase, has & ~surgical, rgb, output, out, positive)
         return metrics
+
+    def _real_paired_metrics(self):
+        """RealPaired/<NAME>/<metric> on SHIQ / PSD test pairs, Real_<NAME> panels.
+
+        Real photographs with a highlight-free ground truth, evaluation only
+        (utilities/real_paired_eval.py): never in training or the validation
+        loss. Runs on rank 0 with the weights being validated (EMA when on).
+        """
+        cfg = self.config.get("REAL_PAIRED_EVAL", {}) or {}
+        if not cfg.get("ENABLED", False) or not self._is_main_process():
+            return {}
+        from utilities import real_paired_eval
+
+        amp_ctx = (
+            torch.autocast(device_type="cuda", dtype=self.amp_dtype)
+            if self.use_amp
+            else nullcontext()
+        )
+
+        def forward(rgb):
+            with amp_ctx:
+                return self.model(self._inference_input(rgb))
+
+        panels = int(cfg.get("PANELS", 6) or 0) if (self.wandb or self.mlcp.run is not None) else 0
+        was_training = self.model.training
+        self.model.eval()
+        metrics = {}
+        try:
+            for name, dcfg in (cfg.get("DATASETS") or {}).items():
+                pairs = real_paired_eval.list_pairs(name, dcfg.get("SPLIT", "test"))
+                pairs = real_paired_eval.pick(pairs, int(dcfg.get("N", 200) or 0), int(cfg.get("SEED", 0)))
+                if not pairs:
+                    self.logger.warning(f"REAL_PAIRED_EVAL: no {name} pairs found", context="VALIDATION")
+                    continue
+                t0 = time.time()
+                scores, shown = real_paired_eval.evaluate(
+                    forward,
+                    pairs,
+                    float(self.config.INPAINT_MASK_THRESHOLD),
+                    int(dcfg.get("SIZE", 448)),
+                    self.device,
+                    mask_threshold=float(dcfg.get("MASK_THRESHOLD", 0.1)),
+                    panels=panels,
+                )
+                metrics.update({f"RealPaired/{name}/{k}": v for k, v in scores.items()})
+                for k, panel in enumerate(shown):
+                    self._add_image_safely(
+                        {},
+                        f"images/Real_{name}/{k:02d}",
+                        panel,
+                        f"{name} (real pair): input | output | ground truth | detector | highlight mask",
+                        0,
+                        "Validation",
+                    )
+                self.logger.info(
+                    f"{name}: {len(pairs)} pairs in {time.time() - t0:.0f}s, "
+                    + ", ".join(f"{k}={v:.3f}" for k, v in scores.items()),
+                    context="VALIDATION",
+                )
+        finally:
+            self.model.train(was_training)
+        return metrics
+
+    def _inference_input(self, rgb):
+        """Model input for a plain RGB batch (detector decides the hole)."""
+        return {
+            "rgb": rgb,
+            "inpaint_mask_threshold": self.config.INPAINT_MASK_THRESHOLD,
+            "inpaint_mask_dilation": self.config.INPAINT_MASK_DILATION,
+            "inpaint_feed_raw_mask": self.config.get("INPAINT_FEED_RAW_MASK", False),
+            "inpaint_soft_composite": bool(self.config.get("INPAINT_SOFT_COMPOSITE", False)),
+            "inpaint_composite_feather": int(self.config.get("INPAINT_COMPOSITE_FEATHER", 0) or 0),
+        }
 
     def _log_real_panels(self, phase, rows, rgb, output, out, positive):
         """images/Real_everyday/{k}: photo | output | detector | labels (REAL_PANELS per epoch)."""
@@ -2978,7 +3058,16 @@ class Engine:
                 step=getattr(self, "_log_step", None),
                 caption=caption,
             )
-        if self.wandb and not self._wandb_already_logged(phase=phase):
+        gallery = self._wandb_gallery_key(key, phase, test_idx)
+        if self.wandb and gallery is not None and tensor is not None:
+            # Logged once at the end of the epoch, all frames under one key:
+            # one W&B panel per group, scrolled across epochs with its slider.
+            index = key.rsplit("/", 1)[1]
+            image = wandb.Image(
+                engine_helpers.to_cpu_image(tensor, batch_idx), caption=f"{index}: {caption}"
+            )
+            self._wandb_galleries.setdefault(gallery, []).append((index, image))
+        elif self.wandb and not self._wandb_already_logged(phase=phase):
             engine_helpers.add_image_safely(
                 viz_dict,
                 key,
@@ -2989,6 +3078,35 @@ class Engine:
                 test_idx,
                 self.metrics["Test"] if "Test" in self.metrics else None,
             )
+
+    # Validation/Test panels logged one key per frozen frame (``<group>/<index>``).
+    WANDB_GALLERIES = (
+        "Comparison_panel",
+        "Core_zoom",
+        "Surgical_synthetic",
+        "Surgical_real",
+        "Real_everyday",
+        "Real_SHIQ",
+        "Real_PSD",
+    )
+
+    def _wandb_gallery_key(self, key, phase, test_idx=None):
+        """W&B key that gathers ``images/<group>/<index>`` panels, or None."""
+        match = re.fullmatch(r"images/(\w+)/\d+", key)
+        if phase not in ("Validation", "Test") or not match or match[1] not in self.WANDB_GALLERIES:
+            return None
+        if not hasattr(self, "_wandb_galleries"):
+            self._wandb_galleries = {}
+        group = key.rsplit("/", 1)[0]
+        if phase == "Test" and test_idx is not None:
+            return f"Test/test_idx_{test_idx}/{group}"
+        return f"{phase}/{group}"
+
+    def _pop_wandb_galleries(self, phase):
+        """{key: [images in index order]} gathered during ``phase``; clears them."""
+        galleries = getattr(self, "_wandb_galleries", {})
+        mine = [k for k in galleries if k.startswith(f"{phase}/")]
+        return {k: [img for _, img in sorted(galleries.pop(k), key=lambda t: t[0])] for k in mine}
 
     def _load_and_increment_test_index(self) -> int:
         """Load current test index from RUN_DIR and increment it for next test.

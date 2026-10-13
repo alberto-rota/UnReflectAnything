@@ -101,8 +101,11 @@ DATASET_DEFAULTS: Dict[str, Dict[str, Any]] = {
         "RGB_EXT": ".png",
         "SURGICAL": True,
     },
+    # Real paired highlight benchmarks: evaluation only, never training (the
+    # dataset builder refuses them; utilities/real_paired_eval.py reads them).
     "PSD": {
-        "ROOT_DIR": "$DATASET_DIR/PSD_Dataset/",
+        "ROOT_DIR": "$DATASET_DIR/EVAL_ONLY/PSD/",
+        "EVAL_ONLY": True,
         "RGB_EXT": ".png",
         "RGB_DIR_NAME": "specular",
         "DIFFUSE_DIR_NAME": "diffuse",
@@ -124,7 +127,8 @@ DATASET_DEFAULTS: Dict[str, Dict[str, Any]] = {
         "SURGICAL": True,
     },
     "SHIQ": {
-        "ROOT_DIR": "$DATASET_DIR/SHIQ/",
+        "ROOT_DIR": "$DATASET_DIR/EVAL_ONLY/SHIQ/",
+        "EVAL_ONLY": True,
         "RGB_DIR_NAME": "diffuse",
         "HIGHLIGHT_DIR_NAME": "highlight",
         "LOAD_HIGHLIGHT": True,

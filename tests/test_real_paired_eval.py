@@ -1,0 +1,58 @@
+import os
+
+import numpy as np
+import pytest
+import torch
+from PIL import Image
+
+from utilities import real_paired_eval
+
+
+def _write(path, array):
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    Image.fromarray((np.clip(array, 0, 1) * 255).astype(np.uint8)).save(path)
+
+
+@pytest.fixture
+def benchmark(tmp_path, monkeypatch):
+    rng = np.random.default_rng(0)
+    base = tmp_path / "EVAL_ONLY" / "TOY" / "test"
+    for i in range(3):
+        diffuse = rng.uniform(0.2, 0.5, (40, 60, 3))
+        mask = np.zeros((40, 60), bool)
+        mask[10:20, 20:30] = True
+        rgb = diffuse + 0.4 * mask[..., None]
+        _write(base / "rgb" / f"{i}.png", rgb)
+        _write(base / "diffuse" / f"{i}.png", diffuse)
+        _write(base / "mask" / f"{i}.png", mask.astype(float))
+    monkeypatch.setattr(real_paired_eval, "ROOT", str(tmp_path / "EVAL_ONLY"))
+    return real_paired_eval.list_pairs("TOY")
+
+
+def test_identity_model_scores_the_do_nothing_baseline(benchmark):
+    def identity(rgb):
+        bright = (rgb.amax(1, keepdim=True) > 0.6).float()
+        return {"diffuse": rgb, "highlight": bright}
+
+    scores, panels = real_paired_eval.evaluate(identity, benchmark, 0.5, 80, torch.device("cpu"), panels=2)
+    assert len(benchmark) == 3 and len(panels) == 2
+    assert scores["psnr"] == pytest.approx(scores["psnr_input"], abs=1e-4)
+    assert scores["recall"] > 0.8 and scores["precision"] > 0.8 and scores["ber"] < 10
+    assert panels[0].shape == (3, 40, 300)
+
+
+def test_perfect_removal_beats_input(benchmark):
+    def oracle(rgb):
+        return {"diffuse": rgb.clamp(max=0.55), "highlight": torch.zeros_like(rgb[:, :1])}
+
+    scores, _ = real_paired_eval.evaluate(oracle, benchmark, 0.5, 80, torch.device("cpu"))
+    assert scores["psnr"] > scores["psnr_input"] + 2
+    assert scores["psnr_mask"] > scores["psnr_mask_input"] + 2
+    assert scores["recall"] == 0 and "precision" not in scores
+
+
+def test_eval_only_datasets_are_refused_for_training():
+    from dataset.wrappers import DATASET_DEFAULTS
+
+    assert DATASET_DEFAULTS["SHIQ"]["EVAL_ONLY"] and DATASET_DEFAULTS["PSD"]["EVAL_ONLY"]
+    assert "EVAL_ONLY" in DATASET_DEFAULTS["PSD"]["ROOT_DIR"]

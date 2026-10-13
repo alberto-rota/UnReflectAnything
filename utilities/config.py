@@ -604,6 +604,12 @@ def create_datasets_from_config(
                 )
                 continue
 
+            if DATASET_DEFAULTS.get(dataset_name, {}).get("EVAL_ONLY") or dataset_config.get("EVAL_ONLY"):
+                raise ValueError(
+                    f"{dataset_name} is evaluation-only: it must not enter training or the "
+                    "validation loss. Evaluate it with REAL_PAIRED_EVAL instead of DATASETS."
+                )
+
             # Fix: Actually apply per-dataset values as override to the ALL_DATASETS defaults (per-dataset takes precedence)
             dataset_config.update(all_overrides)  # then update with per-dataset
 

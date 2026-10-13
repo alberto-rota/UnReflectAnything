@@ -90,13 +90,7 @@ parameters:
         SAMPLE_EVERY_N: 2  # Load every Nth frame
         LOAD_RGB_ONLY: True  # Ignore polarization data if True
     
-      PSD:
-        TRAIN_SCENES: "PSD_Train"  # Training scene name (string or list)
-        VAL_SCENES: "PSD_Val"  # Validation scene name (string or list)
-        TARGET_SIZE: [896,896]  # Target image size [height, width]
-        RESIZE_MODE: "resize+crop"  # Image resizing mode
-        SAMPLE_EVERY_N: 1  # Load every Nth frame (1 = all frames)
-        LOAD_RGB_ONLY: True  # Ignore polarization data if True
+      # PSD and SHIQ are evaluation-only (REAL_PAIRED_EVAL), never listed here.
 
       SCARED:
         VAL_SCENES: ["v22","v23","v24","v25","v26","v27","v28","v29","v30","v31","v32","v33","v34"]  # Validation scene names
