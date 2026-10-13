@@ -167,8 +167,9 @@ parameters:
       PANELS: 6       # Validation/images/Real_<NAME>: input | output | target | detector | mask
       SEED: 0         # fixed subset: the same pairs every epoch and every run
       DATASETS:
-        SHIQ: {N: 200, SIZE: 448}   # 1000 test quadruples, 200x200, highlight masks included
-        PSD: {N: 200, SIZE: 896, MASK_THRESHOLD: 0.1}  # 893 PSD_val pairs, 768x512, mask = rgb - target > 0.1
+        SHIQ: {N: 200}   # 1000 test quadruples, 200x200, highlight masks included
+        PSD: {N: 200, MASK_THRESHOLD: 0.1}  # 893 PSD_val pairs, 768x512, mask = rgb - target > 0.1
+        # Run at short side MODEL.RGB_ENCODER.IMAGE_SIZE in overlapping square windows (the decoders' fixed size).
   DATASET_SAMPLING:
     value:
       MODE: "balanced"  # "concat" (v1: largest dataset dominates) | "balanced" (per-dataset weights below)

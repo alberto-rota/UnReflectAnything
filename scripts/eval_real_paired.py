@@ -1,7 +1,7 @@
 """Score a checkpoint on the real paired benchmarks (SHIQ, PSD): evaluation only.
 
     python scripts/eval_real_paired.py <config.yaml> <weights.pt> <out_dir> \\
-        [--ema] [--datasets SHIQ,PSD] [--n 0] [--size SHIQ=448,PSD=896]
+        [--ema] [--datasets SHIQ,PSD] [--n 0]
 
 Writes <out_dir>/metrics.csv (one row per dataset) and <out_dir>/<NAME>.jpg
 (input | output | ground truth | detector | highlight mask). Same code as the
@@ -35,7 +35,6 @@ p.add_argument("out")
 p.add_argument("--ema", action="store_true", help="use the checkpoint's EMA weights")
 p.add_argument("--datasets", default="SHIQ,PSD")
 p.add_argument("--n", type=int, default=0, help="pairs per dataset (0 = all)")
-p.add_argument("--size", default="SHIQ=448,PSD=896", help="model input short side per dataset")
 p.add_argument("--panels", type=int, default=12)
 a = p.parse_args()
 
@@ -65,7 +64,6 @@ def forward(rgb):
         return model({"rgb": rgb, **flags})
 
 
-sizes = dict(kv.split("=") for kv in a.size.split(","))
 os.makedirs(a.out, exist_ok=True)
 rows = []
 for name in a.datasets.split(","):
@@ -77,7 +75,7 @@ for name in a.datasets.split(","):
         forward,
         pairs,
         float(cfg.INPAINT_MASK_THRESHOLD),
-        int(sizes.get(name, 448)),
+        int(cfg.MODEL.RGB_ENCODER.IMAGE_SIZE),  # short side; square windows of the decoders' fixed size
         torch.device("cuda"),
         panels=a.panels,
     )

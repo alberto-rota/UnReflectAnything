@@ -31,6 +31,7 @@ def benchmark(tmp_path, monkeypatch):
 
 def test_identity_model_scores_the_do_nothing_baseline(benchmark):
     def identity(rgb):
+        assert rgb.shape[-2:] == (80, 80)
         bright = (rgb.amax(1, keepdim=True) > 0.6).float()
         return {"diffuse": rgb, "highlight": bright}
 
@@ -71,3 +72,18 @@ def test_dim_highlight_band_marks_dim_spots_on_glossy_material_only():
     rgb[:, 0, 30:34, 30:34] = 0.9  # a red spot is not whiter than its surroundings
     whiter = dim_highlight_band(rgb, gloss, dict(SPOT_CONTRAST=0.08, MIN_GLOSS=0.3, WHITER=True))
     assert not whiter[0, 0, 32, 32]
+
+
+def test_tiled_feeds_fixed_square_windows_and_blends_without_seams():
+    seen = []
+
+    def model(rgb):
+        seen.append(tuple(rgb.shape[-2:]))
+        return {"diffuse": rgb * 0.5, "highlight": torch.ones_like(rgb[:, :1])}
+
+    x = torch.rand(1, 3, 32, 75)
+    out = real_paired_eval.tiled(model, x, 32)
+    assert set(seen) == {(32, 32)} and len(seen) == 3
+    assert torch.allclose(out["diffuse"], x * 0.5, atol=1e-6)
+    assert torch.allclose(out["highlight"], torch.ones(1, 1, 32, 75))
+    assert real_paired_eval.windows(32, 32) == [0]

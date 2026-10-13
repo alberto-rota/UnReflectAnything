@@ -2329,7 +2329,7 @@ class Engine:
                     forward,
                     pairs,
                     float(self.config.INPAINT_MASK_THRESHOLD),
-                    int(dcfg.get("SIZE", 448)),
+                    int(self.config.MODEL.RGB_ENCODER.IMAGE_SIZE),  # the decoders' fixed input size
                     self.device,
                     mask_threshold=float(dcfg.get("MASK_THRESHOLD", 0.1)),
                     panels=panels,

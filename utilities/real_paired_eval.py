@@ -66,6 +66,43 @@ def model_size(h: int, w: int, short: int, multiple: int = 16) -> Tuple[int, int
     )
 
 
+def windows(length: int, size: int, min_overlap: float = 0.25) -> List[int]:
+    """Start offsets of ``size`` windows covering ``length``, overlapping >= ``min_overlap``."""
+    if length <= size:
+        return [0]
+    n = int(np.ceil((length - size) / (size * (1 - min_overlap)))) + 1
+    return sorted({int(round(o)) for o in np.linspace(0, length - size, n)})
+
+
+def tiled(
+    forward: Callable[[torch.Tensor], Dict[str, torch.Tensor]], x: torch.Tensor, size: int
+) -> Dict[str, torch.Tensor]:
+    """``forward`` on a [1, 3, h, w] image whose short side is ``size``.
+
+    The model takes a fixed size x size input, so the long side is covered by
+    overlapping square windows, blended with a tent weight (no seams, aspect
+    and scale kept as in training's resize+crop).
+    """
+    h, w = x.shape[-2:]
+    acc: Dict[str, torch.Tensor] = {}
+    weight = torch.zeros(1, 1, h, w, device=x.device)
+    ramp = torch.arange(size, device=x.device, dtype=torch.float32)
+    ramp = torch.minimum(ramp + 1, size - ramp)
+    for top in windows(h, size):
+        for left in windows(w, size):
+            out = forward(x[..., top : top + size, left : left + size])
+            tent = (ramp.view(-1, 1) if h > size else torch.ones(size, 1, device=x.device)) * (
+                ramp.view(1, -1) if w > size else torch.ones(1, size, device=x.device)
+            )
+            for key in ("diffuse", "highlight"):
+                t = out[key].float()
+                if key not in acc:
+                    acc[key] = torch.zeros(1, t.shape[1], h, w, device=x.device)
+                acc[key][..., top : top + size, left : left + size] += t * tent
+            weight[..., top : top + size, left : left + size] += tent
+    return {k: v / weight for k, v in acc.items()}
+
+
 @torch.no_grad()
 def evaluate(
     forward: Callable[[torch.Tensor], Dict[str, torch.Tensor]],
@@ -78,9 +115,10 @@ def evaluate(
 ) -> Tuple[Dict[str, float], List[torch.Tensor]]:
     """Run ``forward`` on each pair; metrics at the pair's own resolution.
 
-    forward: rgb [1, 3, h, w] in [0, 1] (model size) -> {"diffuse", "highlight"}.
-    The model runs at short side ``size``; its edit (output - input) is
-    resized back and added to the original. Returns the mean metrics and up
+    forward: rgb [1, 3, size, size] in [0, 1] -> {"diffuse", "highlight"}.
+    The pair is resized to short side ``size`` (the model's input size) and
+    run in square windows (``tiled``); the edit (output - input) is resized
+    back and added to the original. Returns the mean metrics and up
     to ``panels`` panels
     (input | output | ground truth | detector | highlight mask).
 
@@ -110,8 +148,10 @@ def evaluate(
         else:
             mask = highlight_mask(rgb, gt, mask_threshold)
         h, w = rgb.shape[-2:]
-        x = F.interpolate(rgb, size=model_size(h, w, size), mode="bicubic", align_corners=False).clamp(0, 1)
-        out = forward(x)
+        s = size / min(h, w)
+        hw = (max(size, round(h * s)), max(size, round(w * s)))
+        x = F.interpolate(rgb, size=hw, mode="bicubic", align_corners=False).clamp(0, 1)
+        out = tiled(forward, x, size)
         # The model's edit, applied at the pair's resolution: resampling the
         # whole output would cost PSNR the model is not responsible for.
         edit = F.interpolate(out["diffuse"].float() - x, size=(h, w), mode="area")
