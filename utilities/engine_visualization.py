@@ -125,6 +125,9 @@ def prepare_decomposition_dicts_for_logging(
         or "tokens_completed" not in pred_decomposition
     ):
         return
+    # FILL_MODE "lama": no completed tokens, so no token panels; every other
+    # panel is prepared as usual.
+    has_tokens = len(pred_decomposition["tokens_completed"]) > 0
     # Shapes: [B, npatches, embed_dim]
     _, npatches, embed_dim = gt_decomposition["tokens_teacher"][-1].shape
     patch_resolution = int(math.sqrt(npatches))
@@ -132,13 +135,14 @@ def prepare_decomposition_dicts_for_logging(
     # when a recipe trains below the encoder's IMAGE_SIZE.
     image_size = int(pixel_supervision_mask.shape[-1])
     resize = (image_size, image_size)
-    teacher_last = diffuse_teacher_tokens[-1]
-    teacher_chw = (
-        teacher_last.reshape(-1, patch_resolution, patch_resolution, embed_dim)
-        .permute(0, 3, 1, 2)
-        .detach()[0]
-    )
-    _, pca = rgb(teacher_chw, as_tensor=True, return_pca=True)
+    if has_tokens:
+        teacher_last = diffuse_teacher_tokens[-1]
+        teacher_chw = (
+            teacher_last.reshape(-1, patch_resolution, patch_resolution, embed_dim)
+            .permute(0, 3, 1, 2)
+            .detach()[0]
+        )
+        _, pca = rgb(teacher_chw, as_tensor=True, return_pca=True)
 
     def _token_rgb(tokens_chw, pca_obj, resize_wh, blackout=False):
         return rgb(
@@ -153,12 +157,13 @@ def prepare_decomposition_dicts_for_logging(
     sup_pixel = patch_mask_to_pixel_mask(patch_supervision_mask, patch_size=16).int()[0]
     sup_inpaint = sup_pixel * inpaint_pixel
 
-    pred_last = (
-        pred_decomposition["tokens_completed"][-1]
-        .reshape(-1, patch_resolution, patch_resolution, embed_dim)
-        .permute(0, 3, 1, 2)
-        .detach()[0]
-    )
+    if has_tokens:
+        pred_last = (
+            pred_decomposition["tokens_completed"][-1]
+            .reshape(-1, patch_resolution, patch_resolution, embed_dim)
+            .permute(0, 3, 1, 2)
+            .detach()[0]
+        )
 
     gt_decomposition["inpaint_hole"] = inpaint_pixel
     pred_decomposition["inpaint_hole"] = pred_decomposition["highlight_mask"].detach()[
@@ -178,12 +183,13 @@ def prepare_decomposition_dicts_for_logging(
             pred_decomposition["radiance"].detach()
         )
     pred_decomposition["input_rgb"] = gt_decomposition["rgb_highlighted"]
-    gt_decomposition["token_inpaint"] = (
-        _token_rgb(teacher_chw, pca, resize) * inpaint_pixel
-    )
-    pred_decomposition["token_inpaint"] = (
-        _token_rgb(pred_last, pca, resize) * inpaint_pixel
-    )
+    if has_tokens:
+        gt_decomposition["token_inpaint"] = (
+            _token_rgb(teacher_chw, pca, resize) * inpaint_pixel
+        )
+        pred_decomposition["token_inpaint"] = (
+            _token_rgb(pred_last, pca, resize) * inpaint_pixel
+        )
     gt_decomposition["pixel_supervision_mask"] = rgb(
         pixel_supervision_mask.int(),
         resize=resize,
@@ -195,8 +201,9 @@ def prepare_decomposition_dicts_for_logging(
         resize=resize,
         as_tensor=True,
     )
-    gt_decomposition["token_sup"] = _token_rgb(teacher_chw, pca, resize) * sup_inpaint
-    pred_decomposition["token_sup"] = _token_rgb(pred_last, pca, resize) * sup_inpaint
+    if has_tokens:
+        gt_decomposition["token_sup"] = _token_rgb(teacher_chw, pca, resize) * sup_inpaint
+        pred_decomposition["token_sup"] = _token_rgb(pred_last, pca, resize) * sup_inpaint
 
     for key in (
         "masked_diffuse",

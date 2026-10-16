@@ -184,9 +184,22 @@ class FFCResNetGenerator(nn.Module):
             ]
         layers += [nn.ReflectionPad2d(3), nn.Conv2d(ngf, 3, 7), nn.Sigmoid()]
         self.model = nn.Sequential(*layers)
+        self.n_downsampling = n_downsampling
+        self.bottleneck_split = (dim - int(dim * ratio), int(dim * ratio))  # (local, global)
 
-    def forward(self, x: torch.Tensor) -> torch.Tensor:
-        return self.model(x)
+    def bottleneck_size(self, h: int, w: int) -> Tuple[int, int]:
+        for _ in range(self.n_downsampling):  # k3 s2 p1: ceil(n / 2)
+            h, w = (h + 1) // 2, (w + 1) // 2
+        return h, w
+
+    def forward(self, x: torch.Tensor, cond: Optional[torch.Tensor] = None) -> torch.Tensor:
+        """``cond``: [B, local + global, h, w] added to the bottleneck before the FFC blocks."""
+        if cond is None:
+            return self.model(x)
+        head = 2 + self.n_downsampling  # pad, stem, downsamplings
+        x_l, x_g = self.model[:head](x)
+        c_l, c_g = cond.split(self.bottleneck_split, dim=1)
+        return self.model[head:]((x_l + c_l, x_g + c_g))
 
 
 def load_big_lama(path: str) -> FFCResNetGenerator:
@@ -202,6 +215,68 @@ def load_big_lama(path: str) -> FFCResNetGenerator:
     return generator
 
 
+class TokenCondition(nn.Module):
+    """DINO tokens -> features added to the generator's bottleneck.
+
+    Each selected layer is layer-normed; the concatenation, with the patch's
+    hole weight, goes through a two-layer MLP whose output layer starts at
+    zero, so the generator starts exactly as without the condition.
+    """
+
+    def __init__(self, token_dim: int, n_layers: int, out_dim: int, hidden: int = 512):
+        super().__init__()
+        self.norms = nn.ModuleList(nn.LayerNorm(token_dim) for _ in range(n_layers))
+        self.mlp = nn.Sequential(
+            nn.Linear(token_dim * n_layers + 1, hidden),
+            nn.GELU(),
+            nn.Linear(hidden, out_dim),
+        )
+        nn.init.zeros_(self.mlp[-1].weight)
+        nn.init.zeros_(self.mlp[-1].bias)
+
+    def forward(
+        self, tokens: List[torch.Tensor], hole: torch.Tensor, grid: Tuple[int, int]
+    ) -> torch.Tensor:
+        """
+        Args:
+            tokens: per layer [B, N, C] patch tokens.
+            hole: [B, N] patch hole weight (1 = the token was completed).
+            grid: (gh, gw) with gh * gw = N.
+
+        Returns:
+            [B, out_dim, gh, gw] condition on the patch grid.
+        """
+        feats = [norm(t.float()) for norm, t in zip(self.norms, tokens)]
+        feats = torch.cat(feats + [hole.float().unsqueeze(-1)], dim=-1)
+        out = self.mlp(feats)  # [B, N, out_dim]
+        return out.transpose(1, 2).reshape(out.shape[0], -1, *grid)
+
+
+def _window_cond(
+    cond: torch.Tensor,
+    rows: List[int],
+    windows: List[Tuple[int, int, int, int]],
+    size: Tuple[int, int],
+    out: Tuple[int, int],
+) -> torch.Tensor:
+    """Bilinear samples of the patch-grid ``cond`` at the bottleneck cells of each window.
+
+    ``windows`` are (y0, x0, h, w) in pixels of a ``size`` image; the patch
+    grid spans the same field of view. Returns [len(rows), C, *out].
+    """
+    H, W = size
+    hb, wb = out
+    grids = []
+    for y0, x0, h, w in windows:
+        ys = y0 + (torch.arange(hb, device=cond.device, dtype=torch.float32) + 0.5) * (h / hb)
+        xs = x0 + (torch.arange(wb, device=cond.device, dtype=torch.float32) + 0.5) * (w / wb)
+        gy, gx = torch.meshgrid(2 * ys / H - 1, 2 * xs / W - 1, indexing="ij")
+        grids.append(torch.stack((gx, gy), dim=-1))
+    return F.grid_sample(
+        cond[rows], torch.stack(grids), mode="bilinear", padding_mode="border", align_corners=False
+    )
+
+
 class CoreGenerator(nn.Module):
     """Fills the core (inpaint weight >= ``threshold``) of a composite with an FFC generator.
 
@@ -212,6 +287,9 @@ class CoreGenerator(nn.Module):
     In training the generator runs on one ``crop`` x ``crop`` window per image,
     centred on a random core pixel (the composite elsewhere is unchanged); in
     eval on the whole image. Its BatchNorm statistics stay frozen.
+
+    With ``token_cond`` ({"token_dim", "n_layers", "hidden"}) the image's DINO
+    tokens condition the bottleneck (``TokenCondition``).
     """
 
     def __init__(
@@ -221,6 +299,7 @@ class CoreGenerator(nn.Module):
         grow: int = 4,
         crop: int = 384,
         min_core: int = 64,
+        token_cond: Optional[dict] = None,
     ):
         super().__init__()
         self.threshold = float(threshold)
@@ -228,6 +307,14 @@ class CoreGenerator(nn.Module):
         self.crop = int(crop)
         self.min_core = int(min_core)
         self.generator = load_big_lama(weights) if weights else FFCResNetGenerator()
+        self.token_cond = None
+        if token_cond:
+            self.token_cond = TokenCondition(
+                int(token_cond["token_dim"]),
+                int(token_cond["n_layers"]),
+                sum(self.generator.bottleneck_split),
+                int(token_cond.get("hidden", 512)),
+            )
 
     def train(self, mode: bool = True):
         super().train(mode)
@@ -245,17 +332,26 @@ class CoreGenerator(nn.Module):
         ramp = F.avg_pool2d(hole, 2 * r + 1, stride=1, padding=r, count_include_pad=False)
         return hole, torch.maximum(ramp * hole, core)
 
-    def _generate(self, context: torch.Tensor, hole: torch.Tensor) -> torch.Tensor:
+    def _generate(self, context: torch.Tensor, hole: torch.Tensor, cond=None) -> torch.Tensor:
+        """``cond``: None or (patch-grid condition, rows, windows, image size)."""
         with torch.autocast(device_type=context.device.type, enabled=False):
             context, hole = context.float(), hole.float()
-            out = self.generator(torch.cat([context * (1 - hole), hole], dim=1))
+            inp = torch.cat([context * (1 - hole), hole], dim=1)
+            if cond is None:
+                out = self.generator(inp)
+            else:
+                grid, rows, windows, size = cond
+                bottleneck = self.generator.bottleneck_size(*inp.shape[-2:])
+                out = self.generator(inp, _window_cond(grid.float(), rows, windows, size, bottleneck))
         return hole * out + (1 - hole) * context
 
-    def forward(self, context: torch.Tensor, weight: torch.Tensor) -> dict:
+    def forward(self, context: torch.Tensor, weight: torch.Tensor, tokens=None) -> dict:
         """
         Args:
             context: [B, 3, H, W] composite in [0, 1] (the generator's input outside the hole).
             weight: [B, 1, H, W] inpaint weight; 1 where nothing of the surface is left.
+            tokens: with ``token_cond``, (per-layer [B, N, C] tokens, [B, N]
+                patch hole weight, (gh, gw) patch grid); ignored otherwise.
 
         Returns:
             ``diffuse`` (composite with the core filled), ``core_ramp`` (blend
@@ -267,12 +363,21 @@ class CoreGenerator(nn.Module):
         # into the unmixing that produced the context.
         context = context.detach()
         b, _, h, w = context.shape
+        grid = None
+        if self.token_cond is not None:
+            if tokens is None:
+                raise ValueError("CoreGenerator with token_cond needs the tokens")
+            layers, token_hole, patch_grid = tokens
+            grid = self.token_cond([t.detach() for t in layers], token_hole.detach(), patch_grid)
         if not self.training or self.crop <= 0 or self.crop >= min(h, w):
             has_core = hole.flatten(1).sum(1) >= self.min_core
             if not bool(has_core.any()):
                 return {"diffuse": context, "core_ramp": torch.zeros_like(ramp), "core_hole": hole}
             ramp = ramp * has_core.view(b, 1, 1, 1)
-            fill = self._generate(context, hole)
+            cond = None
+            if grid is not None:
+                cond = (grid, list(range(b)), [(0, 0, h, w)] * b, (h, w))
+            fill = self._generate(context, hole, cond)
             out = ramp * fill + (1 - ramp) * context
             return {"diffuse": out, "core_ramp": ramp, "core_hole": hole}
 
@@ -292,7 +397,10 @@ class CoreGenerator(nn.Module):
         window = lambda t, i, y0, x0: t[i : i + 1, :, y0 : y0 + s, x0 : x0 + s]
         ctx = torch.cat([window(context, *c[:3]) for c in crops])
         hol = torch.cat([window(hole, *c[:3]) for c in crops])
-        fill = self._generate(ctx, hol)
+        cond = None
+        if grid is not None:
+            cond = (grid, [c[0] for c in crops], [(c[1], c[2], s, s) for c in crops], (h, w))
+        fill = self._generate(ctx, hol, cond)
         out = context.clone()
         for k, (i, y0, x0, _) in enumerate(crops):
             r = window(ramp, i, y0, x0)

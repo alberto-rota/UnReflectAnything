@@ -260,6 +260,9 @@ def optimizers(model, config):
     # Generative core fill (UNMIX.CORE_GENERATOR); no LR = frozen.
     core_cfg = (config.MODEL.get("UNMIX", {}) or {}).get("CORE_GENERATOR", {}) or {}
     core_lr = float(core_cfg.get("LR", 0.0) or 0.0)
+    # Its token condition (new, zero-initialised output) may take its own LR.
+    core_cond_lr = (core_cfg.get("TOKEN_COND", {}) or {}).get("LR", None)
+    core_cond_lr = core_lr if core_cond_lr is None else float(core_cond_lr)
 
     # Get decoder-specific learning rates from config
     decoder_lrs = {}
@@ -303,6 +306,7 @@ def optimizers(model, config):
     context_attention_params = []
     student_params = []
     core_params = []
+    core_cond_params = []
     decoder_param_groups = {}  # decoder_name -> list of params
 
     for name, p in effective_model.named_parameters():
@@ -321,6 +325,8 @@ def optimizers(model, config):
             pixel_refiner_params.append(p)
         elif name.startswith("latent_student."):
             student_params.append(p)
+        elif name.startswith("core_generator.token_cond."):
+            core_cond_params.append(p)
         elif name.startswith("core_generator."):
             core_params.append(p)
         elif name.startswith("decoders."):
@@ -432,6 +438,16 @@ def optimizers(model, config):
                 {"params": core_params, "lr": core_lr, "weight_decay": weight_decay}
             )
             param_group_components.append("Core Generator")
+
+    if len(core_cond_params) > 0:
+        if core_cond_lr == 0.0:
+            for p in core_cond_params:
+                p.requires_grad = False
+        else:
+            param_groups.append(
+                {"params": core_cond_params, "lr": core_cond_lr, "weight_decay": weight_decay}
+            )
+            param_group_components.append("Core Token Condition")
 
     # Add decoder groups with their specific learning rates
     for decoder_name, decoder_params in decoder_param_groups.items():

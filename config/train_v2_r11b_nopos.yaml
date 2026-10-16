@@ -1,0 +1,30 @@
+# Round 11b-nopos (2026-10-15): r11a without teacher positives.
+# r11a's Marigold positives (score >= 0.15, luma >= 0.3) covered windows, sky,
+# walls, tabletops and skin on everyday photos; with the radiance floor at those
+# positives the radiance head learned to subtract light there (blue windows,
+# smudged faces; tmp/r11a_infer_sweep, tmp/QUEUE.md). A compact rule
+# (utilities/teacher_labels.py) still put most positives on non-highlights.
+# Here the teacher only marks an unsure band (no loss), so dim real highlights
+# are no longer taught as clean; positives come from rendered highlights only
+# (fainter EXPOSURE as in r11a). Warm start r10 EMA, detector + radiance only.
+# Launch: tmp/r11b_queue/chain.sh config/train_v2_r11b_nopos.yaml tmp/v2_r11b_nopos ura-train-r11b-nopos
+BASE_CONFIG: train_v2_r11a.yaml
+
+parameters:
+  NOTES:
+    value: "v2 r11b-nopos: teacher unsure band only (no teacher positives); warm start solar-sky-26"
+  TEACHER_LABELS:
+    value:
+      ENABLED: True
+      MAPS_DIR: "$DATASET_DIR/TEACHER_MAPS/marigold_r384_s1_res"
+      ONLY_MAPPED: [COCO, ADE20K, PLACES365, SCANNET, DIV2K]
+      RULE: threshold
+      POS_THRESHOLD: 2.0  # never: no teacher positives, no radiance floor
+      POS_MIN_LUMA: 1.0
+      POS_TARGET: 0.7
+      UNSURE_THRESHOLD: 0.1
+      UNSURE_GROW: 4
+      SUPERVISION_MARGIN: 6
+      RADIANCE_FLOOR_SCALE: 0.5
+      WEIGHT_RADIANCE: 1.0
+      HOLES: False

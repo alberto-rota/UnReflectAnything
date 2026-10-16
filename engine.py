@@ -29,6 +29,7 @@ from utilities.masking import (
     patch_masks,
 )
 from utilities.specular_rendering import srgb_to_linear
+from utilities.teacher_labels import compact_teacher_labels
 from utilities.real_highlights import (
     dim_highlight_band,
     real_highlight_labels,
@@ -1534,18 +1535,39 @@ class Engine:
                     luma = (
                         clean_rgb * clean_rgb.new_tensor([0.299, 0.587, 0.114]).view(1, 3, 1, 1)
                     ).sum(1, keepdim=True)
-                    teacher_positive = (
-                        (score >= float(teacher_cfg.get("POS_THRESHOLD", 0.1)))
-                        & (luma >= float(teacher_cfg.get("POS_MIN_LUMA", 0.75)))
-                        & rows
-                    )
-                    grow = int(teacher_cfg.get("UNSURE_GROW", 4))
-                    teacher_unsure = (
-                        F.max_pool2d(
-                            (score >= float(teacher_cfg.get("UNSURE_THRESHOLD", 0.1))).float(),
-                            2 * grow + 1, 1, grow,
-                        ) > 0
-                    ) & rows
+                    teacher_large = None
+                    if teacher_cfg.get("RULE", "threshold") == "compact":
+                        # Compact, locally contrasted positives; large bright
+                        # regions (windows, sky, tables) stay supervised clean
+                        # (utilities/teacher_labels.py).
+                        labels = compact_teacher_labels(
+                            score,
+                            luma,
+                            pos_threshold=float(teacher_cfg.get("POS_THRESHOLD", 0.25)),
+                            pos_min_luma=float(teacher_cfg.get("POS_MIN_LUMA", 0.6)),
+                            min_contrast=float(teacher_cfg.get("MIN_CONTRAST", 0.12)),
+                            context_frac=float(teacher_cfg.get("CONTEXT_FRAC", 0.12)),
+                            max_width_frac=float(teacher_cfg.get("MAX_WIDTH_FRAC", 0.06)),
+                            unsure_threshold=float(teacher_cfg.get("UNSURE_THRESHOLD", 0.15)),
+                            unsure_grow=int(teacher_cfg.get("UNSURE_GROW", 4)),
+                            large_threshold=float(teacher_cfg.get("LARGE_THRESHOLD", 0.1)),
+                        )
+                        teacher_positive = labels["positive"] & rows
+                        teacher_unsure = labels["unsure"] & rows
+                        teacher_large = labels["large"] & rows
+                    else:
+                        teacher_positive = (
+                            (score >= float(teacher_cfg.get("POS_THRESHOLD", 0.1)))
+                            & (luma >= float(teacher_cfg.get("POS_MIN_LUMA", 0.75)))
+                            & rows
+                        )
+                        grow = int(teacher_cfg.get("UNSURE_GROW", 4))
+                        teacher_unsure = (
+                            F.max_pool2d(
+                                (score >= float(teacher_cfg.get("UNSURE_THRESHOLD", 0.1))).float(),
+                                2 * grow + 1, 1, grow,
+                            ) > 0
+                        ) & rows
                     # Radiance lower bound at positives: FLOOR_SCALE of the
                     # linear light the teacher's sRGB excess implies.
                     floor_scale = float(teacher_cfg.get("RADIANCE_FLOOR_SCALE", 0.5))
@@ -1568,6 +1590,14 @@ class Engine:
                     pixel_supervision_mask = pixel_supervision_mask * (
                         ~untrusted
                     ).to(pixel_supervision_mask.dtype)
+                    if teacher_large is not None:
+                        # Like MATTE_BRIGHT_NEGATIVES: the photo is the clean
+                        # target on large bright regions, so the radiance head
+                        # learns to leave windows / sky / tables alone.
+                        teacher_large = teacher_large & ~untrusted
+                        pixel_supervision_mask = (
+                            pixel_supervision_mask.bool() | teacher_large
+                        ).to(pixel_supervision_mask.dtype)
                     if teacher_cfg.get("HOLES", False):
                         pixel_inpaint_mask = pixel_inpaint_mask | teacher_positive
                         dataset_hole = (
@@ -1585,6 +1615,10 @@ class Engine:
                         "Masks/teacher_unsure_fraction": float(teacher_unsure.float().mean()),
                         "Masks/teacher_rows": float(rows.float().mean()),
                     }
+                    if teacher_large is not None:
+                        teacher_fractions["Masks/teacher_large_fraction"] = float(
+                            teacher_large.float().mean()
+                        )
 
                 ### UNMIX targets: the linear radiance the renderer added, and
                 # the region where the clean image differs at all from the
@@ -1715,7 +1749,10 @@ class Engine:
                     # The unmixing's own losses grade its composite: the core
                     # generator's fill is graded by CORE_GAN (no pixel loss).
                     loss_prediction = pred_decomposition
-                    if "diffuse_pre_core" in pred_decomposition:
+                    # FILL_MODE "lama": pre-core is the raw unmix with the
+                    # white core; the generator's fill is the result to grade.
+                    lama_fill = getattr(self._unwrap_model(), "fill_mode", "tokens") == "lama"
+                    if "diffuse_pre_core" in pred_decomposition and not lama_fill:
                         loss_prediction = dict(
                             pred_decomposition,
                             diffuse=pred_decomposition["diffuse_pre_core"],

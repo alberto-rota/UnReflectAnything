@@ -1,11 +1,12 @@
 """Precompute Marigold teacher highlight maps for a fixed subset of training frames.
 
     PYTHONPATH=tmp/teachers/site python scripts/precompute_teacher_maps.py <config.yaml> <maps_dir> \\
-        [--per-dataset COCO=6000,ADE20K=3000,...] [--resolution 384] [--steps 1] [--max-minutes 100]
+        [--per-dataset COCO=6000,ADE20K=3000,...] [--resolution 384] [--steps 1] [--max-minutes 100] [--shard k/n]
 
 Writes <maps_dir>/<DATASET>/<raw path relative to the dataset root>.png: the
 teacher score (scripts/teacher_maps.py marigold_score) of the whole original
-frame at --resolution long side; the training loader upsamples it and applies
+frame at --resolution long side, the photo-excess score in <maps_dir> and the
+residual-layer score in <maps_dir>_res (one Marigold pass, both kept); the training loader upsamples it and applies
 the frame's own resize, crop and augmentation (TEACHER_LABELS, dataset
 teacher_maps_dir). The subset is a prefix of one fixed shuffle of each
 dataset's training frames, so a larger --per-dataset extends a smaller one. Maps already written
@@ -57,42 +58,51 @@ def main():
     p.add_argument("--resolution", type=int, default=384)
     p.add_argument("--steps", type=int, default=1)
     p.add_argument("--seed", type=int, default=0)
-    p.add_argument("--score", default="", choices=["", "_res"], help="'' photo excess, '_res' Marigold residual layer")
     p.add_argument("--max-minutes", type=float, default=100.0)
+    p.add_argument("--shard", default="0/1", help="k/n: compute every n-th missing map from the k-th (parallel workers)")
     a = p.parse_args()
     budget = {k: int(v) for k, v in (kv.split("=") for kv in a.per_dataset.split(","))}
     datasets = training_frames(a.config, budget)
+    maps_dir = os.path.expandvars(a.maps_dir).rstrip("/")
     todo = []
     for name, n in budget.items():
         if name not in datasets:
             print(f"{name}: not among the config's training datasets, skipped", flush=True)
             continue
         ds = datasets[name]
-        ds.teacher_maps_dir = os.path.expandvars(a.maps_dir)
+        ds.teacher_maps_dir = maps_dir
         raws = sorted(pair[0] for pair in ds.scene_pairs)
         # One fixed shuffle, then a prefix: a larger --per-dataset extends a
         # smaller one, so earlier maps stay part of the subset.
         random.Random(a.seed).shuffle(raws)
         raws = raws[:n] if n else raws
-        missing = [(r, ds.teacher_map_path(r)) for r in raws if not os.path.exists(ds.teacher_map_path(r))]
+        missing = []
+        for r in raws:
+            outs = {"": ds.teacher_map_path(r)}
+            outs["_res"] = maps_dir + "_res" + outs[""][len(maps_dir):]
+            if not all(os.path.exists(o) for o in outs.values()):
+                missing.append((r, outs))
         print(f"{name}: {len(raws)} frames in the subset, {len(missing)} to compute", flush=True)
         todo += missing
+    k, n = map(int, a.shard.split("/"))
+    todo = todo[k::n]
     if not todo:
         print("all maps present", flush=True)
         return
     run = marigold_teacher("cuda", a.resolution, a.steps)
     t0 = time.time()
     done = 0
-    for raw, out in todo:
+    for raw, outs in todo:
         if (time.time() - t0) / 60 > a.max_minutes:
             print(f"time budget reached: {done} maps written, {len(todo) - done} left (run again to resume)", flush=True)
             return
         rgb = np.asarray(Image.open(raw).convert("RGB"), np.float32) / 255.0
-        score = run(rgb)[a.score]
-        os.makedirs(os.path.dirname(out), exist_ok=True)
-        tmp = out + ".tmp.png"
-        Image.fromarray((np.clip(score, 0, 1) * 255).round().astype(np.uint8)).save(tmp)
-        os.replace(tmp, out)  # never leave a half-written map behind
+        scores = run(rgb)
+        for suffix, out in outs.items():
+            os.makedirs(os.path.dirname(out), exist_ok=True)
+            tmp = out + ".tmp.png"
+            Image.fromarray((np.clip(scores[suffix], 0, 1) * 255).round().astype(np.uint8)).save(tmp)
+            os.replace(tmp, out)  # never leave a half-written map behind
         done += 1
         if done % 500 == 0:
             print(f"{done}/{len(todo)} maps, {(time.time() - t0) / done:.2f} s/frame", flush=True)

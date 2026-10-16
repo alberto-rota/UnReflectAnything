@@ -1571,10 +1571,21 @@ class UnReflect_Model_TokenInpainter(UnReflect_Model):
         # Generative fill of the fully lost core (core_generator.py).
         self.core_generator = None
         core_cfg = self.unmix_cfg.get("core_generator")
+        # Which DINO tokens condition the generator: None, "completed" or "input".
+        self.core_token_source = None
         if core_cfg:
             from core_generator import CoreGenerator
 
-            self.core_generator = CoreGenerator(**core_cfg)
+            core_cfg = dict(core_cfg)
+            token_cond = core_cfg.pop("token_cond", None)
+            if token_cond:
+                token_cond = dict(token_cond)
+                self.core_token_source = token_cond.pop("source", "completed")
+                token_cond["token_dim"] = self.embed_dim
+                token_cond["n_layers"] = len(
+                    self.dinov3.config["return_selected_layers"]
+                )
+            self.core_generator = CoreGenerator(**core_cfg, token_cond=token_cond)
         self.fill_mode = "tokens"
         self._core_threshold = (
             self.core_generator.threshold if self.core_generator is not None else None
@@ -1838,7 +1849,7 @@ class UnReflect_Model_TokenInpainter(UnReflect_Model):
                 float(threshold) if mode == "lama" else self._core_threshold
             )
 
-    def _unmix_composite(self, x, inpainted, radiance, patch_mask):
+    def _unmix_composite(self, x, inpainted, radiance, patch_mask, core_tokens=None):
         """Blend a subtractive highlight removal with the token-inpainted repair.
 
         The renderer adds radiance in linear RGB before the sensor clips, so
@@ -1852,6 +1863,8 @@ class UnReflect_Model_TokenInpainter(UnReflect_Model):
             radiance: [B, 3, H, W] predicted linear radiance in [0, 1].
             patch_mask: [B, 1, h, w] replaced tokens; ``inpainted`` is only a
                 repair inside them.
+            core_tokens: tokens conditioning the core generator (its
+                ``forward``), or None.
 
         Returns:
             Dict with the composite ``diffuse`` and its parts.
@@ -1884,7 +1897,7 @@ class UnReflect_Model_TokenInpainter(UnReflect_Model):
             result = {"diffuse_unmixed": unmixed, "inpaint_weight": weight, "diffuse": unmixed}
             if self.core_generator is not None:
                 result["diffuse_pre_core"] = unmixed
-                result.update(self.core_generator(unmixed, weight))
+                result.update(self.core_generator(unmixed, weight, core_tokens))
             return result
 
         result = {
@@ -1906,7 +1919,7 @@ class UnReflect_Model_TokenInpainter(UnReflect_Model):
         core_generator = getattr(self, "core_generator", None)
         if core_generator is not None:
             result["diffuse_pre_core"] = result["diffuse"]
-            result.update(core_generator(result["diffuse"], weight))
+            result.update(core_generator(result["diffuse"], weight, core_tokens))
         return result
 
     def _unmix_lost(self, x, radiance):
@@ -2136,7 +2149,9 @@ class UnReflect_Model_TokenInpainter(UnReflect_Model):
         # FILL "lama": the generator fills the whole lost region in pixel
         # space; no token completion, no diffuse decoder (set_fill_mode).
         lama_fill = self.fill_mode == "lama" and self.unmix_cfg.get("enabled", False)
-        for n, T in enumerate([] if lama_fill else context_tokens):  # (B,N,C)
+        # A generator conditioned on the completed tokens still needs them.
+        complete_tokens = not lama_fill or self.core_token_source == "completed"
+        for n, T in enumerate(context_tokens if complete_tokens else []):  # (B,N,C)
             if feed_raw_mask:
                 inpaint_arg = gate_patch if is_soft_mask else patch_inpaint_mask
             elif is_soft_mask:
@@ -2176,9 +2191,18 @@ class UnReflect_Model_TokenInpainter(UnReflect_Model):
             outputs[name] = dec(decoder_input_tokens)
 
         if self.unmix_cfg.get("enabled", False) and ("diffuse" in outputs or lama_fill):
+            core_tokens = None
+            if self.core_token_source is not None:
+                layers = (
+                    completed_tokens_detached
+                    if self.core_token_source == "completed"
+                    else context_tokens
+                )
+                core_tokens = (layers, gate_patch, tuple(outputs["patch_mask"].shape[-2:]))
             outputs.update(
                 self._unmix_composite(
-                    x, outputs.get("diffuse"), outputs["radiance"], outputs["patch_mask"]
+                    x, outputs.get("diffuse"), outputs["radiance"], outputs["patch_mask"],
+                    core_tokens=core_tokens,
                 )
             )
         elif self.pixel_refiner is not None and "diffuse" in outputs:

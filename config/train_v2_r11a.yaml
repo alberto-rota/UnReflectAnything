@@ -16,8 +16,14 @@
 #             the teacher's excess), out of every "keep the photo" loss;
 #   unsure    teacher >= UNSURE_THRESHOLD (grown): no loss at all;
 #   clean     the rest, as before.
-# Thresholds chosen on Hypersim val (tmp/label_bench_lowres), SHIQ / PSD only
-# reported. Surgical rows keep r10's REAL_HIGHLIGHTS labels.
+# Teacher: the residual-layer score (marigold_score "residual", maps in
+# <MAPS_DIR>) at 384 px, 1 step. Thresholds chosen on Hypersim val
+# (tmp/label_bench_all + a positive-gate sweep, 2026-10-15), SHIQ / PSD only
+# reported. Hypersim (P / R): positive score >= 0.15 & luma >= 0.3: 0.84 / 0.51
+# (the draft >= 0.1 & luma >= 0.75: 0.86 / 0.17); unsure >= 0.1 grown 4 px
+# leaves 17% of highlight pixels supervised as clean (current rule 74%) and
+# 28% of other pixels unsupervised. 512 px was only slightly better
+# (F1 0.74 vs 0.70) at twice the cost. Surgical rows keep r10's REAL_HIGHLIGHTS labels.
 #
 # Fainter rendered highlights: PBR_MATERIALS.EXPOSURE [0.1, 30] (r10 [0.2, 40]):
 # ~40% of lights stay below 1 (unclipped), ~19% below 0.3 (r10 ~30% / ~11%).
@@ -49,10 +55,10 @@ parameters:
   TEACHER_LABELS:
     value:
       ENABLED: True
-      MAPS_DIR: "$DATASET_DIR/TEACHER_MAPS/marigold_r384_s1"
+      MAPS_DIR: "$DATASET_DIR/TEACHER_MAPS/marigold_r384_s1_res"
       ONLY_MAPPED: [COCO, ADE20K, PLACES365, SCANNET, DIV2K]
-      POS_THRESHOLD: 0.1
-      POS_MIN_LUMA: 0.75
+      POS_THRESHOLD: 0.15
+      POS_MIN_LUMA: 0.3
       POS_TARGET: 0.7
       UNSURE_THRESHOLD: 0.1
       UNSURE_GROW: 4

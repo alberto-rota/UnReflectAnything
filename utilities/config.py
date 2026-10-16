@@ -127,7 +127,22 @@ def _core_generator_cfg(cfg) -> Optional[dict]:
         # Training window (px) around a core; 0 = whole image.
         "crop": int(cfg.get("CROP", 384)),
         "min_core": int(cfg.get("MIN_CORE", 64)),
+        "token_cond": _token_cond_cfg(cfg.get("TOKEN_COND", None)),
     }
+
+
+def _token_cond_cfg(cfg) -> Optional[dict]:
+    """CORE_GENERATOR.TOKEN_COND -> {"source", "hidden"}, or None (off).
+
+    DINO tokens added to the generator's bottleneck (core_generator.TokenCondition).
+    SOURCE "completed": the token inpainter's output; "input": the raw tokens.
+    """
+    if not cfg or not cfg.get("ENABLED", False):
+        return None
+    source = str(cfg.get("SOURCE", "completed"))
+    if source not in ("completed", "input"):
+        raise ValueError(f"TOKEN_COND.SOURCE must be 'completed' or 'input', got {source!r}")
+    return {"source": source, "hidden": int(cfg.get("HIDDEN", 512))}
 
 
 def _guided_radiance_cfg(cfg) -> Optional[dict]:
@@ -420,6 +435,14 @@ def create_model_from_config(
         model_kwargs["latent_student_cfg"] = latent_student_cfg_from_config(model_config)
 
     model = model_class(**model_kwargs).to(device)
+    # UNMIX.CORE_GENERATOR.FILL_MODE "lama": the generator fills the whole lost
+    # region (inpaint weight >= FILL_THRESHOLD); no token inpainter or diffuse
+    # decoder, in training and inference alike (models.set_fill_mode).
+    core_config = ((model_config.get("UNMIX", {}) or {}).get("CORE_GENERATOR", {}) or {})
+    if core_config.get("ENABLED", False) and core_config.get("FILL_MODE", "tokens") != "tokens":
+        model.set_fill_mode(
+            core_config["FILL_MODE"], float(core_config.get("FILL_THRESHOLD", 0.5))
+        )
     # torch.compile is incompatible with nn.DataParallel; skip when using DataParallel
     dp_or_ddp = distribute in (DISTRIBUTE_DP, DISTRIBUTE_DDP)
     should_compile = config.get("USE_TORCH_COMPILE", False) and not dp_or_ddp

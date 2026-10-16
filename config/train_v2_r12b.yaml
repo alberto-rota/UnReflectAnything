@@ -1,0 +1,31 @@
+# Round 12b (queue step B5, tmp/QUEUE.md): LaMa conditioned on DINO tokens.
+# Gate B4 (2026-10-16): r12a's LaMa-only fill (flowing-moon-30) matches the
+# two-path fill on real everyday sheets and is better on surgical cores, but
+# trails it by 0.77 dB on synthetic everyday highlights (19.96 vs 20.73,
+# scripts/compare_fill.py). The two-path fill decodes the token inpainter's
+# completed DINO tokens; here LaMa reads them instead of the diffuse decoder.
+#
+# TOKEN_COND (core_generator.TokenCondition): the completed tokens of the 4
+# selected layers (frozen MAT inpainter), layer-normed, with the patch hole
+# weight, through a 2-layer MLP added to LaMa's bottleneck before the FFC
+# blocks. Its output layer starts at zero, so the run starts exactly as r12a
+# (INIT_WEIGHTS: r12a epoch-4 EMA) and the condition can only add information.
+# Own LR for the new MLP; the generator keeps r12a's.
+BASE_CONFIG: train_v2_r12a.yaml
+
+parameters:
+  NOTES:
+    value: "v2 r12b: LaMa-only fill conditioned on the completed DINO tokens, from r12a"
+  INIT_WEIGHTS:
+    value: "$RESULTS_DIR/r12b_init/r12a_ema_weights.pt"
+  EPOCHS:
+    value: 4
+  MODEL:
+    value:
+      UNMIX:
+        CORE_GENERATOR:
+          TOKEN_COND:
+            ENABLED: True
+            SOURCE: completed
+            HIDDEN: 512
+            LR: 2.0e-4

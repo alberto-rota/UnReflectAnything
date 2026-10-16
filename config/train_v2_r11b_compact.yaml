@@ -1,0 +1,31 @@
+# Round 11b-compact (2026-10-15): r11a with the compact teacher rule
+# (utilities/teacher_labels.py, strict setting): positives must be teacher-scored
+# (>= 0.3), bright (luma >= 0.7), 0.15 brighter than their surround and narrower
+# than 5% of the short side; large bright teacher-scored regions (windows, sky,
+# tables) are supervised clean. Hypersim val (tmp/r11a_infer_sweep/compact.log):
+# positive precision 0.90, recall 0.05. Paired with r11b-nopos. Warm start r10 EMA.
+# Launch: tmp/r11b_queue/chain.sh config/train_v2_r11b_compact.yaml tmp/v2_r11b_compact ura-train-r11b-compact
+BASE_CONFIG: train_v2_r11a.yaml
+
+parameters:
+  NOTES:
+    value: "v2 r11b-compact: compact teacher positives + large-bright clean; warm start solar-sky-26"
+  TEACHER_LABELS:
+    value:
+      ENABLED: True
+      MAPS_DIR: "$DATASET_DIR/TEACHER_MAPS/marigold_r384_s1_res"
+      ONLY_MAPPED: [COCO, ADE20K, PLACES365, SCANNET, DIV2K]
+      RULE: compact
+      POS_THRESHOLD: 0.3
+      POS_MIN_LUMA: 0.7
+      MIN_CONTRAST: 0.15
+      CONTEXT_FRAC: 0.12
+      MAX_WIDTH_FRAC: 0.05
+      UNSURE_THRESHOLD: 0.15
+      UNSURE_GROW: 4
+      LARGE_THRESHOLD: 0.1
+      POS_TARGET: 0.7
+      SUPERVISION_MARGIN: 6
+      RADIANCE_FLOOR_SCALE: 0.5
+      WEIGHT_RADIANCE: 1.0
+      HOLES: False

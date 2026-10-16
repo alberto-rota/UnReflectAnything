@@ -515,7 +515,8 @@ class UnReflectLoss(nn.Module):
         # ====================================================================
 
         # Feature-space distillation on masked patches
-        if self.weight_token_inpaint > 0:
+        # FILL_MODE "lama" leaves the token lists empty: nothing to grade.
+        if self.weight_token_inpaint > 0 and prediction.get("tokens_completed", None) != []:
             if "tokens_completed" not in prediction:
                 raise KeyError(
                     "prediction must include 'tokens_completed' when weight_token_inpaint > 0"

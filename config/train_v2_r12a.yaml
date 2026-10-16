@@ -1,0 +1,80 @@
+# Round 12a (queue step B4, tmp/QUEUE.md): one fill pathway, LaMa only.
+# Detector (gate A, 2026-10-16, tmp/QUEUE.md): r11b-compact (zany-dust-29)
+# epoch-3 EMA with r10's (solar-sky-26) radiance decoder: SHIQ F1 0.31, PSNR
+# 28.13; PSD 24.37; clean on held-out everyday + surgical sheets (tmp/gateA).
+#
+# FILL_MODE "lama" (utilities/config.py -> models.set_fill_mode): no token
+# inpainter, no diffuse decoder; the big-LaMa core generator fills every pixel
+# whose unmix inpaint weight reaches FILL_THRESHOLD, in training and inference.
+# Zero-shot on r10 weights (scripts/compare_fill.py): SHIQ / PSD and surgical
+# tied with the two-path fill, everyday synthetic cores -1.2 dB, 1.5x faster;
+# this run fine-tunes the generator for the larger region.
+# Only the generator trains (CORE_GAN, r8 recipe, REPLACE_LOSS); detector,
+# radiance, token path all LR 0. Validation grades the generator's fill in lama
+# mode (engine.py), so the plateau scheduler and early stop see it.
+# CROP 512 (r8: 384): at threshold 0.5 the hole is the whole feathered lost
+# region, larger than r8's cores.
+BASE_CONFIG: train_v2_r11b_compact.yaml
+
+parameters:
+  NOTES:
+    value: "v2 r12a: LaMa-only fill (core generator on the whole lost region), detector/radiance frozen"
+  INIT_WEIGHTS:
+    value: "$RESULTS_DIR/r12a_init/detector_ema_weights.pt"
+  EPOCHS:
+    value: 4
+  DATASET_SAMPLING:
+    value:
+      SAMPLES_PER_EPOCH: 2400  # 600 batches of 4
+  MAX_RUN_MINUTES:
+    value: 100
+  CHECKPOINT_EVERY_MINUTES:
+    value: 15
+  BATCH_SIZE:
+    value: 4
+  GRADIENT_ACCUMULATION_STEPS:
+    value: 1
+  TOKEN_INPAINT_LOSS_WEIGHT:
+    value: 0.0
+  WEIGHT_CONTEXT_COPY:
+    value: 0.0
+  MODEL:
+    value:
+      DECODERS:
+        diffuse:
+          DECODER_LR: 0.0
+        highlight:
+          DECODER_LR: 0.0
+        radiance:
+          DECODER_LR: 0.0
+      TOKEN_INPAINTER:
+        TOKEN_INPAINTER_LR: 0.0
+      PIXEL_REFINER:
+        LR: 0.0
+        CONTEXT_ATTENTION:
+          LR: 0.0
+      UNMIX:
+        CORE_GENERATOR:
+          ENABLED: True
+          WEIGHTS: DATA/models/lama/big-lama.pt  # overwritten by INIT_WEIGHTS
+          FILL_MODE: lama
+          FILL_THRESHOLD: 0.5
+          THRESHOLD: 0.95
+          GROW: 4
+          CROP: 512
+          MIN_CORE: 64
+          LR: 5.0e-5
+  CORE_GAN:
+    value:
+      ENABLED: True
+      REPLACE_LOSS: True
+      MASK_UNTRUSTED_REAL: True
+      WEIGHT_ADV: 0.3
+      WEIGHT_FM: 100.0
+      WEIGHT_PERCEPTUAL: 1.0
+      WEIGHT_GRAM: 0.5
+      WEIGHT_LOWFREQ: 1.0
+      LOWFREQ_POOL: 8
+      R1: 0.001
+      D_LR: 1.0e-4
+      D_WARMUP_STEPS: 300
