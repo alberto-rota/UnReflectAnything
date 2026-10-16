@@ -1750,9 +1750,15 @@ class Engine:
                     # generator's fill is graded by CORE_GAN (no pixel loss).
                     loss_prediction = pred_decomposition
                     # FILL_MODE "lama": pre-core is the raw unmix with the
-                    # white core; the generator's fill is the result to grade.
+                    # white core; the generator's fill is the result to grade
+                    # in validation. Training with CORE_GAN (REPLACE_LOSS off,
+                    # e.g. detector + generator) grades the fill by CORE_GAN
+                    # only, so no pixel loss blurs it.
                     lama_fill = getattr(self._unwrap_model(), "fill_mode", "tokens") == "lama"
-                    if "diffuse_pre_core" in pred_decomposition and not lama_fill:
+                    gan_graded = is_training and self.core_gan is not None
+                    if "diffuse_pre_core" in pred_decomposition and (
+                        not lama_fill or gan_graded
+                    ):
                         loss_prediction = dict(
                             pred_decomposition,
                             diffuse=pred_decomposition["diffuse_pre_core"],

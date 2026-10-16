@@ -1,0 +1,42 @@
+# Round 13: long joint run from the chosen weights (user, 2026-10-16: settle on
+# r12a, then "a very large training for the newest best weights" at full GPU).
+# Warm start: r12a (flowing-moon-30) epoch-4 EMA = LaMa-only fill on the gate-A
+# detector (r11b-compact) with r10's radiance (DATA/results/r12b_init).
+#
+# r12a trained only the generator and plateaued after one epoch; r11b-compact's
+# detector was still improving at its last epoch (val loss 1.032 -> 1.020,
+# precision 0.48 -> 0.49). Here both train together:
+#   detector   its own losses with the compact teacher labels (r11b-compact);
+#              in FILL_MODE lama nothing else reaches it (the inpaint weight
+#              uses the binary patch mask).
+#   generator  CORE_GAN only (REPLACE_LOSS off: the unmix losses grade the
+#              pre-fill composite in training, engine.py), as in r12a.
+# Radiance stays r10's (r11's own radiance repainted windows / faces), token
+# path unused. No token condition: r12b's DINO condition gives +0.3 dB on
+# everyday synthetic cores but its dark stipple on clustered surgical
+# speculars persists at any scale or hole-size gate (tmp/stipple_diag).
+# Batch 6 (r12a: 4; 8 OOMs under the 40 GB cap), 4800 samples/epoch, 16 epochs; 100-min resumable chunks.
+BASE_CONFIG: train_v2_r12a.yaml
+
+parameters:
+  NOTES:
+    value: "v2 r13: long joint detector + LaMa-fill run from r12a (r10 radiance frozen)"
+  INIT_WEIGHTS:
+    value: "$RESULTS_DIR/r12b_init/r12a_ema_weights.pt"
+  EPOCHS:
+    value: 16
+  DATASET_SAMPLING:
+    value:
+      SAMPLES_PER_EPOCH: 4800
+  BATCH_SIZE:
+    value: 6
+  KEEP_EPOCH_CHECKPOINTS:
+    value: 3
+  MODEL:
+    value:
+      DECODERS:
+        highlight:
+          DECODER_LR: 5.0e-5
+  CORE_GAN:
+    value:
+      REPLACE_LOSS: False
