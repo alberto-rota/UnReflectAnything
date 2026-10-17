@@ -1,0 +1,29 @@
+# Round 14: the long best-weights run (user, 2026-10-17: "launch whatever
+# promises to get us the best weights; long experiment, whole GPU").
+# Same recipe as r13 (joint detector + LaMa-only fill, r10 radiance frozen,
+# CORE_GAN only on the generator), scaled up:
+#   init     r13 (logical-eon-32) epoch-7 EMA, if gate R13 holds the fill
+#            against r12a; else r12a's EMA (DATA/results/r14_init).
+#   batch    12 on the whole GPU (r13: 6 under the 40 GB cap); twice the
+#            samples per GAN/discriminator step.
+#   length   24 epochs x 7200 samples = 173k images (r13: 77k), StepLR
+#            halving 4 times; ~3 days in 100-min resumable chunks.
+# r13's val loss plateaued at 0.887-0.889 after epoch 4 at batch 6.
+BASE_CONFIG: train_v2_r13.yaml
+
+parameters:
+  NOTES:
+    value: "v2 r14: long whole-GPU joint detector + LaMa-fill run (r13 recipe, batch 12, 173k images)"
+  INIT_WEIGHTS:
+    value: "$RESULTS_DIR/r14_init/init_ema_weights.pt"
+  EPOCHS:
+    value: 24
+  DATASET_SAMPLING:
+    value:
+      SAMPLES_PER_EPOCH: 7200
+  BATCH_SIZE:
+    value: 12
+  MAX_VALIDATION_BATCHES:
+    value: 100
+  MAX_GPU_MEMORY_GB:
+    value: 85

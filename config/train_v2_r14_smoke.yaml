@@ -1,0 +1,37 @@
+# GPU smoke for round 14 (config/train_v2_r14.yaml): LaMa-only fill trains,
+# validation grades the fill, MAX_RUN_MINUTES stop and resume.
+BASE_CONFIG: train_v2_r14.yaml
+
+parameters:
+  NOTES:
+    value: "smoke: v2 r14"
+  DATASET_SAMPLING:
+    value:
+      SAMPLES_PER_EPOCH: 96
+  EPOCHS:
+    value: 2
+  MAX_RUN_MINUTES:
+    value: 4
+  MAX_VALIDATION_BATCHES:
+    value: 6
+  MAX_TEST_BATCHES:
+    value: 2
+  REAL_PAIRED_EVAL:
+    value:
+      DATASETS:
+        SHIQ: {N: 4}
+        PSD: {N: 4}
+  LOG_INTERVAL:
+    value: 1
+  IMAGE_LOG_INTERVAL:
+    value: 4
+  VAL_IMAGE_LOG_INTERVAL:
+    value: 4
+  NO_WANDB:
+    value: True
+  CHECKPOINT_EVERY_MINUTES:
+    value: 1
+  MLCP_ENABLED:
+    value: True
+  MLCP_DIR:
+    value: tmp/v2_r14_smoke/mlcp
