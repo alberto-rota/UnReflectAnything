@@ -375,7 +375,8 @@ def sample_targets(
 ) -> torch.Tensor:
     """score [B,1,h,w] >= 0 -> flat pixel index [B] drawn proportionally."""
     b = score.shape[0]
-    flat = score.flatten(1).float()
+    # A NaN/inf in one sample's gloss maps must not abort training.
+    flat = torch.nan_to_num(score.flatten(1).float(), nan=0.0, posinf=0.0, neginf=0.0).clamp_min(0)
     flat = flat + (flat.sum(1, keepdim=True) <= 0).float()  # uniform if empty
     return torch.multinomial(flat, 1, generator=generator).squeeze(1)
 

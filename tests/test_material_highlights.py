@@ -153,3 +153,15 @@ def test_gloss_probability_separates_matte_from_glossy():
     probs[0, DMS46_CLASSES.index("glass"), 0, 1] = 1
     g = gloss_probability(probs)[0, 0, 0]
     assert g[0] < 0.1 and g[1] > 0.9
+
+
+def test_sample_targets_ignores_non_finite_scores():
+    score = torch.zeros(3, 1, 4, 4)
+    score[0, 0, 1, 2] = 1.0
+    score[0, 0, 0, 0] = float("nan")
+    score[1] = float("nan")
+    score[2, 0, 3, 3] = float("inf")
+    score[2, 0, 2, 2] = -1.0
+    idx = mh.sample_targets(score)
+    assert idx[0] == 6
+    assert (idx >= 0).all() and (idx < 16).all()
