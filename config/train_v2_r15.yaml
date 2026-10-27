@@ -1,0 +1,50 @@
+# Round 15: long whole-GPU run of the zany-dust-29 recipe (user, 2026-10-27:
+# "the absolute best experiment was zany-dust-29"; best checkpoints, long run,
+# GPU to the max).
+#
+# Why this recipe and not r14's: SHIQ / PSD per epoch (W&B, 200 pairs each):
+#   zany-dust-29 (r11b-compact)  SHIQ 28.73 / 28.67 / 28.53, in-mask 19.1-18.8
+#   r12a / r13 / r14             SHIQ 27.92-27.99, in-mask 17.4-17.6, flat
+# r14 (efficient-brook-34) trained the LaMa fill + detector for 173k images and
+# SHIQ never moved. What made zany better is its own detector + radiance heads
+# trained on compact teacher labels; r12a onward swapped r10's radiance back in.
+# zany saw only 3 x 1200 images (batch 2 x accum 2) and its val loss was still
+# falling (1.032 -> 1.020).
+#
+# Same recipe (train_v2_r11b_compact.yaml: detector LR 1e-4, radiance 5e-5,
+# everything else frozen, two-path token fill + frozen LaMa cores), scaled up:
+#   init     zany-dust-29 epoch-3 EMA (DATA/results/r15_init)
+#   batch    12 (zany: 2 x accum 2), same LRs; smoke peak 61.8 GB under the
+#            70 GB cap, ~21 s/batch (batch 16 OOMs at 70 GB)
+#   length   24 epochs x 6000 samples = 144k images (zany: 3.6k), StepLR
+#            halving every 6 epochs; ~2.9 h train + ~0.5 h val per epoch,
+#            ~3.4 days in 100-min resumable chunks
+#   ckpts    every epoch kept (~2.6 GB each), SHIQ / PSD (200 pairs, eval
+#            only, not in the val loss) logged per epoch
+# Known zany caveat: its radiance tints windows / skies and smudges faces on
+# some everyday frames (tmp/gateA); judge the candidates on sheets too.
+# Launch: tmp/v2_r14/chain.sh config/train_v2_r15.yaml tmp/v2_r15 ura-r15
+BASE_CONFIG: train_v2_r11b_compact.yaml
+
+parameters:
+  NOTES:
+    value: "v2 r15: long whole-GPU run of the zany-dust-29 recipe (detector + radiance, compact teacher labels)"
+  INIT_WEIGHTS:
+    value: "$RESULTS_DIR/r15_init/zany_ep3_ema_weights.pt"
+  EPOCHS:
+    value: 24
+  DATASET_SAMPLING:
+    value:
+      SAMPLES_PER_EPOCH: 6000
+  BATCH_SIZE:
+    value: 12
+  GRADIENT_ACCUMULATION_STEPS:
+    value: 1
+  MAX_VALIDATION_BATCHES:
+    value: 60
+  KEEP_EPOCH_CHECKPOINTS:
+    value: 0
+  EARLY_STOPPING_PATIENCE:
+    value: 100
+  MAX_GPU_MEMORY_GB:
+    value: 70
