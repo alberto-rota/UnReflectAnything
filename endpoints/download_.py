@@ -13,6 +13,7 @@ from ._shared import (
     download_notebooks,
     download_weights,
     get_cache_dir,
+    WEIGHTS_REVISION,
 )
 
 
@@ -100,8 +101,9 @@ def download(
     for asset_item in asset_list:
         if asset_item == "weights":
             weights_dir = output_path / "weights"
-            WEIGHTS_REVISION="a0d3c7bff5ddb2c430e74b5f8ee67be7cc28fcbe"
-            download_weights(output_dir=weights_dir, variant=WEIGHTS_REVISION, force=force)
+            # "default" = the HF commit this package release was built for.
+            revision = WEIGHTS_REVISION if variant in (None, "default") else variant
+            download_weights(output_dir=weights_dir, variant=revision, force=force)
             asset_dirs["weights"] = weights_dir
         elif asset_item == "images":
             images_dir = output_path / "images"

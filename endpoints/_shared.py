@@ -25,6 +25,9 @@ DEFAULT_CONFIG_FILENAME = "pretrained_config.yaml"
 # v2 weights live in weights_v2/: unreflectanything 1.x downloads weights/*.pt
 # and cannot build the v2 architecture, so v1 files stay where they were.
 WEIGHTS_SUBFOLDER = "weights_v2"
+# HF model-repo commit the package downloads weights from (the commit that
+# added weights_v2/unreflectanything_v2.pt). Bump with each weights release.
+WEIGHTS_REVISION = "f48b53781971a02d9fa56804a3861cae5301d719"
 IMAGES_SUBFOLDER = "sample_images"
 NOTEBOOKS_SUBFOLDER = "notebooks"
 CONFIGS_SUBFOLDER = "configs"
