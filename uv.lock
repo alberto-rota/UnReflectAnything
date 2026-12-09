@@ -4928,6 +4928,42 @@ name = "unreflectanything"
 version = "2.0.0"
 source = { editable = "." }
 dependencies = [
+    { name = "dill" },
+    { name = "dotmap" },
+    { name = "huggingface-hub" },
+    { name = "lovely-tensors" },
+    { name = "matplotlib" },
+    { name = "numpy" },
+    { name = "opencv-python" },
+    { name = "pandas" },
+    { name = "paramiko" },
+    { name = "pillow" },
+    { name = "python-dotenv" },
+    { name = "pyyaml" },
+    { name = "rerun-sdk" },
+    { name = "rich" },
+    { name = "scikit-learn" },
+    { name = "scipy" },
+    { name = "torch" },
+    { name = "torchvision" },
+    { name = "tqdm" },
+    { name = "transformers" },
+    { name = "wandb" },
+]
+
+[package.optional-dependencies]
+dev = [
+    { name = "build" },
+    { name = "twine" },
+]
+diffusion = [
+    { name = "accelerate" },
+    { name = "diffusers" },
+    { name = "safetensors" },
+]
+
+[package.dev-dependencies]
+dev = [
     { name = "debugpy" },
     { name = "dill" },
     { name = "dotmap" },
@@ -4962,23 +4998,40 @@ dependencies = [
     { name = "wandb" },
 ]
 
-[package.optional-dependencies]
-dev = [
-    { name = "build" },
-    { name = "twine" },
-]
-diffusion = [
-    { name = "accelerate" },
-    { name = "diffusers" },
-    { name = "safetensors" },
-]
-
 [package.metadata]
 requires-dist = [
     { name = "accelerate", marker = "extra == 'diffusion'", specifier = ">=1.0" },
     { name = "build", marker = "extra == 'dev'", specifier = ">=1.2" },
-    { name = "debugpy", specifier = "==1.8.20" },
     { name = "diffusers", marker = "extra == 'diffusion'", specifier = ">=0.34" },
+    { name = "dill", specifier = ">=0.3.8" },
+    { name = "dotmap", specifier = ">=1.3.30" },
+    { name = "huggingface-hub", specifier = ">=0.34" },
+    { name = "lovely-tensors", specifier = ">=0.1.17" },
+    { name = "matplotlib", specifier = ">=3.8" },
+    { name = "numpy", specifier = ">=1.26" },
+    { name = "opencv-python", specifier = ">=4.9" },
+    { name = "pandas", specifier = ">=2.1" },
+    { name = "paramiko", specifier = ">=3.4" },
+    { name = "pillow", specifier = ">=10.0" },
+    { name = "python-dotenv", specifier = ">=1.0" },
+    { name = "pyyaml", specifier = ">=6.0" },
+    { name = "rerun-sdk", specifier = ">=0.20" },
+    { name = "rich", specifier = ">=13.0" },
+    { name = "safetensors", marker = "extra == 'diffusion'", specifier = ">=0.5" },
+    { name = "scikit-learn", specifier = ">=1.4" },
+    { name = "scipy", specifier = ">=1.11" },
+    { name = "torch", specifier = ">=2.9", index = "https://download.pytorch.org/whl/cu130" },
+    { name = "torchvision", specifier = ">=0.24", index = "https://download.pytorch.org/whl/cu130" },
+    { name = "tqdm", specifier = ">=4.66" },
+    { name = "transformers", git = "https://github.com/huggingface/transformers?rev=2fe43376cdde02b7ffcf117e6eb9aa4375fb2dd1" },
+    { name = "twine", marker = "extra == 'dev'", specifier = ">=5.1" },
+    { name = "wandb", specifier = ">=0.19" },
+]
+provides-extras = ["dev", "diffusion"]
+
+[package.metadata.requires-dev]
+dev = [
+    { name = "debugpy", specifier = "==1.8.20" },
     { name = "dill", specifier = "==0.4.1" },
     { name = "dotmap", specifier = "==1.3.30" },
     { name = "fvcore", specifier = "==0.1.5.post20221221" },
@@ -5002,7 +5055,6 @@ requires-dist = [
     { name = "pyyaml", specifier = "==6.0.3" },
     { name = "rerun-sdk", specifier = "==0.29.1" },
     { name = "rich", specifier = "==14.3.2" },
-    { name = "safetensors", marker = "extra == 'diffusion'", specifier = ">=0.5" },
     { name = "scikit-image", specifier = "==0.26.0" },
     { name = "scikit-learn", specifier = "==1.8.0" },
     { name = "scipy", specifier = "==1.17.0" },
@@ -5010,10 +5062,8 @@ requires-dist = [
     { name = "torchvision", specifier = "==0.29.0", index = "https://download.pytorch.org/whl/cu130" },
     { name = "tqdm", specifier = "==4.67.3" },
     { name = "transformers", git = "https://github.com/huggingface/transformers?rev=2fe43376cdde02b7ffcf117e6eb9aa4375fb2dd1" },
-    { name = "twine", marker = "extra == 'dev'", specifier = ">=5.1" },
     { name = "wandb", specifier = "==0.24.2" },
 ]
-provides-extras = ["dev", "diffusion"]
 
 [[package]]
 name = "uri-template"

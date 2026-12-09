@@ -599,15 +599,15 @@ Examples:
         "-t",
         "--threshold",
         type=float,
-        default=0.2,
-        help="Highlight mask threshold (default: 0.2)",
+        default=None,
+        help="Highlight mask threshold (default: the checkpoint's training value, 0.2)",
         metavar="FLOAT",
     )
     p_inf.add_argument(
         "--dilation",
         type=int,
-        default=3,
-        help="Highlight mask dilation in pixels (default: 3)",
+        default=None,
+        help="Highlight mask dilation in pixels (default: the checkpoint's training value, 5)",
         metavar="INT",
     )
     p_inf.add_argument(

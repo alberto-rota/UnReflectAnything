@@ -82,8 +82,8 @@ def inference(
     config: Optional[Union[str, PathLike, Path, dict]] = None,
     device: Optional[str] = None,
     batch_size: int = 4,
-    threshold: float = 0.2,
-    dilation: int = 3,
+    threshold: Optional[float] = None,
+    dilation: Optional[int] = None,
     resize_output: bool = True,
     verbose: bool = False,
     model: Optional[Any] = None,
@@ -113,9 +113,10 @@ def inference(
         device: Target device: ``"cuda"`` / ``"gpu"`` or ``"cpu"``.  If ``None``,
             auto-detected (CUDA if available, else CPU).  Ignored when *model* is provided.
         batch_size: Images per forward pass when processing directories.
-        threshold: Highlight-mask threshold passed to the model (default 0.2).
+        threshold: Highlight-mask threshold passed to the model (default: the
+            checkpoint's training value, 0.2 for v2).
         dilation: Highlight-mask dilation in pixels passed to the model
-            (default 3, the training recipe).
+            (default: the checkpoint's training value, 5 for v2).
         resize_output: Resize saved images back to original dimensions.
         verbose: Print progress information.
         model: Pre-built ``UnReflectModel`` instance.  When provided the
@@ -246,8 +247,8 @@ def _inference_tensor(
     weights_path: Optional[Union[str, Path]] = None,
     config: Optional[Union[str, Path, dict]] = None,
     device: str = "cuda",
-    threshold: float = 0.2,
-    dilation: int = 3,
+    threshold: Optional[float] = None,
+    dilation: Optional[int] = None,
     verbose: bool = False,
     composite: bool = False,
     mode: str = "feedforward",
@@ -300,8 +301,8 @@ def _inference_files_return_tensors(
     config: Optional[Union[str, Path, dict]] = None,
     device: str = "cuda",
     batch_size: int = 4,
-    threshold: float = 0.2,
-    dilation: int = 3,
+    threshold: Optional[float] = None,
+    dilation: Optional[int] = None,
     resize_output: bool = True,
     verbose: bool = False,
     composite: bool = False,
@@ -378,8 +379,8 @@ def _inference_files_save(
     input_path: Path,
     output_path: Path,
     batch_size: int = 4,
-    threshold: float = 0.2,
-    dilation: int = 3,
+    threshold: Optional[float] = None,
+    dilation: Optional[int] = None,
     resize_output: bool = True,
     verbose: bool = False,
     show_progress: bool = False,

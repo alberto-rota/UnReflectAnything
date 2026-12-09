@@ -32,7 +32,37 @@ classifiers = [
   "Programming Language :: Python :: 3.12",
   "Topic :: Scientific/Engineering :: Artificial Intelligence",
 ]
+# Runtime dependencies of the published package (inference API, CLI, Space).
+# Lower bounds only: the exact training environment (GB10, torch cu130) is
+# pinned in the dev group below and in uv.lock.
 dependencies = [
+    "dill>=0.3.8",
+    "dotmap>=1.3.30",
+    "huggingface-hub>=0.34",
+    "lovely-tensors>=0.1.17",
+    "matplotlib>=3.8",
+    "numpy>=1.26",
+    "opencv-python>=4.9",
+    "pandas>=2.1",
+    "paramiko>=3.4",
+    "pillow>=10.0",
+    "python-dotenv>=1.0",
+    "pyyaml>=6.0",
+    "rerun-sdk>=0.20",
+    "rich>=13.0",
+    "scikit-learn>=1.4",
+    "scipy>=1.11",
+    "torch>=2.9",
+    "torchvision>=0.24",
+    "tqdm>=4.66",
+    "transformers>=4.56,<5",  # 5.x nests the DINOv3 backbone (keys model.layer.*)
+    "wandb>=0.19",
+]
+
+# Training / research environment. `uv sync` installs the dev group by default,
+# so the GB10 .venv keeps these exact versions.
+[dependency-groups]
+dev = [
     "dill==0.4.1",
     "mlcp",
     "dotmap==1.3.30",
@@ -105,18 +135,17 @@ py-modules = [
   "ablate_agent",
   "engine",
   "evaluate",
+  "core_generator",
   "geometry",
   "highlight_render",
   "inference",
   "latent_student",
   "logger",
-  "mat_token_inpainter",
   "loss_utils",
   "losses",
   "main",
   "metrics",
   "models",
-  "models_old",
   "utilities.model",
   "optimization",
   "projections",

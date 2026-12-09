@@ -15,12 +15,16 @@ from typing import Any, List, Optional, Sequence
 # Default Hugging Face repo for assets (override with UNREFLECTANYTHING_WEIGHTS_REPO)
 DEFAULT_WEIGHTS_REPO = "AlbeRota/UnReflectAnything"
 
-# Default checkpoint filename under the cache dir (must match what the HF repo provides)
-DEFAULT_WEIGHTS_FILENAME = "full_model_weights.pt"
+# Default checkpoint filename under the cache dir (must match what the HF repo provides).
+# v2 has its own name so a v1 checkpoint cached by unreflectanything 1.x
+# (full_model_weights.pt) is never picked up by mistake.
+DEFAULT_WEIGHTS_FILENAME = "unreflectanything_v2.pt"
 DEFAULT_CONFIG_FILENAME = "pretrained_config.yaml"
 
-# Subfolder names in the HuggingFace repo (must match mgmt/upload_hf.py)
-WEIGHTS_SUBFOLDER = "weights"
+# Subfolder names in the HuggingFace repo (must match mgmt/upload_hf.py).
+# v2 weights live in weights_v2/: unreflectanything 1.x downloads weights/*.pt
+# and cannot build the v2 architecture, so v1 files stay where they were.
+WEIGHTS_SUBFOLDER = "weights_v2"
 IMAGES_SUBFOLDER = "sample_images"
 NOTEBOOKS_SUBFOLDER = "notebooks"
 CONFIGS_SUBFOLDER = "configs"

@@ -31,6 +31,12 @@ Example:
 
 from __future__ import annotations
 
+import os as _os
+
+# Library use: research modules imported below must not drop *.log files into
+# the caller's working directory (logger.get_logger honours this switch).
+_os.environ.setdefault("UNREFLECTANYTHING_NO_LOG_FILES", "1")
+
 __all__ = [
     # New API (recommended)
     "inference",

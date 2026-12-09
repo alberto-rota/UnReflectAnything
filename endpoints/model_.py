@@ -113,7 +113,7 @@ class UnReflectModel(_nn_module_base()):
                 building the architecture.  When ``False`` only build the
                 architecture — useful for custom training or fine-tuning.
             weights_path: Path to a ``.pt`` checkpoint file.  Falls back to the
-                cached ``full_model_weights.pt`` when ``None``.
+                cached ``unreflectanything_v2.pt`` when ``None``.
                 *Ignored when* ``weights`` *is provided.*
             device: Target device string (``"cuda"``, ``"cpu"``, ``"cuda:1"``, …).
             config_path: Path to a YAML config describing the architecture.
@@ -172,6 +172,21 @@ class UnReflectModel(_nn_module_base()):
         self._device = torch_device
         self._inpaint_feed_raw_mask = bool(
             model_config.get("INPAINT_FEED_RAW_MASK", False)
+        )
+        # Mask threshold / dilation the checkpoint was trained and validated
+        # with; forward() uses them unless the caller overrides.
+        self._mask_threshold = float(
+            model_config.get("INPAINT_MASK_THRESHOLD", 0.2) or 0.2
+        )
+        dil = model_config.get("INPAINT_MASK_DILATION", 3)
+        self._mask_dilation = int(3 if dil is None else dil)
+        # Composite flags the checkpoint was trained with (v2: soft gate and
+        # feathered paste-back); same values as the training forward.
+        self._inpaint_soft_composite = bool(
+            model_config.get("INPAINT_SOFT_COMPOSITE", False)
+        )
+        self._inpaint_composite_feather = int(
+            model_config.get("INPAINT_COMPOSITE_FEATHER", 0) or 0
         )
         self._verbose = verbose
         self._diffusion_backend = None
@@ -338,6 +353,11 @@ class UnReflectModel(_nn_module_base()):
                 _strip(params)
         _strip(model.get("DECODER"))
         _strip(model.get("TOKEN_INPAINTER"))
+        # v2 core generator: training seeded it from a local big-lama
+        # TorchScript file; the checkpoint carries the fine-tuned generator.
+        core = (model.get("UNMIX") or {}).get("CORE_GENERATOR")
+        if isinstance(core, dict) and core.get("WEIGHTS"):
+            core["WEIGHTS"] = None
         return cfg
 
     @staticmethod
@@ -432,8 +452,8 @@ class UnReflectModel(_nn_module_base()):
     def forward(
         self,
         images: "Tensor",
-        threshold: float = 0.2,
-        dilation: int = 3,
+        threshold: Optional[float] = None,
+        dilation: Optional[int] = None,
         inpaint_mask_override: Optional["Tensor"] = None,
         return_dict: bool = False,
         composite: bool = False,
@@ -450,8 +470,9 @@ class UnReflectModel(_nn_module_base()):
         Args:
             images: ``[B, 3, H, W]`` float tensor with values in ``[0, 1]``.
             threshold: Highlight-head cutoff. Scores above this open a hole.
-                Default ``0.2``, the training recipe.
-            dilation: Predicted-mask dilation in pixels. Default ``3``.
+                Default: the checkpoint's training value (``0.2``).
+            dilation: Predicted-mask dilation in pixels. Default: the
+                checkpoint's training value (``5`` for v2).
             inpaint_mask_override: Optional ``[B, 1, H, W]`` mask. A boolean
                 tensor is a teacher hole and is not dilated. A float tensor is
                 a soft highlight prediction.
@@ -482,9 +503,15 @@ class UnReflectModel(_nn_module_base()):
         rgb_in = images.to(device=self._device, dtype=torch.float32)  # [B,3,H,W]
         batch = {
             "rgb": rgb_in,
-            "inpaint_mask_threshold": threshold,
-            "inpaint_mask_dilation": dilation,
+            "inpaint_mask_threshold": (
+                self._mask_threshold if threshold is None else float(threshold)
+            ),
+            "inpaint_mask_dilation": (
+                self._mask_dilation if dilation is None else int(dilation)
+            ),
             "inpaint_feed_raw_mask": self._inpaint_feed_raw_mask,
+            "inpaint_soft_composite": self._inpaint_soft_composite,
+            "inpaint_composite_feather": self._inpaint_composite_feather,
         }
         if inpaint_mask_override is not None:
             # Keep a boolean teacher hole boolean. Casting it to float makes

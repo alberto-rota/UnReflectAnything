@@ -388,6 +388,11 @@ def get_logger(module_name, log_to_file=True, relative_log_dir="", log_all_ranks
     if annotate_rank is None:
         annotate_rank = os.environ.get("DDP_LOG_ANNOTATE_RANK", "0").strip().lower() in ("1", "true", "yes")
 
+    # The pip package (unreflectanything/__init__) sets this so importing the
+    # library never writes log files into the user's working directory.
+    if os.environ.get("UNREFLECTANYTHING_NO_LOG_FILES", "0").strip().lower() in ("1", "true", "yes"):
+        log_to_file = False
+
     log_file = None
     if log_to_file:
         # Ensure log directory exists (after expansion)

@@ -18,7 +18,7 @@ UnReflectAnything works on both natural indoor and surgical/endoscopic domain da
 ![examples](https://raw.githubusercontent.com/alberto-rota/UnReflectAnything/refs/heads/main/assets/header.png)
 
 > [!IMPORTANT]
-> The maintainers are still working on an official API and Weights release for UnReflectAnything. In v1.0.2 the model is available from the API with `pretrained=False` by deafault, and forecefully setting it `True` will display a warning and weights will not be downloaded. Stay tuned for the official release!
+> **v2 weights are out (2.0.0).** `pip install unreflectanything` then `ura download --weights` gets the v2 checkpoint (`unreflectanything_v2.pt`, 2.26 GB). v2 subtracts faint highlights in linear RGB and regenerates only the pixels the sensor clipped with a LaMa-style generator; defaults (threshold 0.2, dilation 5 px) are the training values. The v1 paper weights remain available with `pip install "unreflectanything<2"`. Details on the [model card](https://huggingface.co/AlbeRota/UnReflectAnything).
 
 ## What's new in v2
 UnReflectAnything v2 keeps the v1 idea (synthetic specularities, supervision in DINOv3 feature space) and upgrades the supervision, the data pipeline and the optimisation. Every feature is config-gated with v1 defaults; `config/train_v2.yaml` is the full recipe and [CHANGELOG.md](CHANGELOG.md) documents every key.
@@ -86,7 +86,7 @@ unreflectanything download --images
 
 Weights are stored by default in `~/.cache/unreflectanything/weights` (or `$XDG_CACHE_HOME/unreflectanything/weights` if set ; `%LOCALAPPDATA%\unreflectanything` for Windows). Use `--output-dir` to choose another location. 
 
-Both the weights and images are stored on the [HuggingFace Model Repo](https://huggingface.co/spaces/AlbeRota/UnReflectAnything-Demo).
+Both the weights and images are stored on the [HuggingFace Model Repo](https://huggingface.co/AlbeRota/UnReflectAnything).
 
 ## Enable shell completion
 Shell completion is available for the `bash` and `zsh` shells. Run
@@ -147,7 +147,7 @@ ModelClass = unreflect.model()
 
 # Get a pretrained model (torch.nn.Module) and run on batched RGB
 unreflectmodel = unreflect.model(pretrained=True)  # uses cached weights; run 'unreflect download --weights' first
-images = torch.rand(2, 3, 448, 448, device="cuda")  # [B, 3, H, W], values in [0, 1]
+images = torch.rand(2, 3, 896, 896, device="cuda")  # [B, 3, H, W], values in [0, 1]; v2 runs at 896 px
 model_out = unreflectmodel(images)  # [B, 3, H, W] diffuse tensor
 
 # File-based or tensor-based inference (one-shot, no model handle)
